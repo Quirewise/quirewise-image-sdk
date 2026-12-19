@@ -95,13 +95,11 @@ Future<void> main(List<String> args) async {
       }
       final ImageSnapshot snapshot = await project.snapshot();
       try {
-        try {
-          await snapshot.encode(ImageOutput.jpeg);
-          throw StateError('JPEG must be rejected');
-        } on ImageSdkException catch (error) {
-          _expect(error.code == ImageFailure.unsupported, 'JPEG encode -> unsupported');
-          _expect(error.detail == 'encode.jpeg.unsupported', 'JPEG is never silently substituted');
-        }
+        // M3: JPEG export is allowed only for fully opaque canvases.
+        final Uint8List jpeg = await snapshot.encode(ImageOutput.jpeg);
+        _expect(jpeg.isNotEmpty && jpeg[0] == 0xFF && jpeg[1] == 0xD8,
+            'opaque canvas -> JPEG succeeds (SOI present)');
+        _expect((await snapshot.diagnostics()).opaque, 'opaque diagnostics agree');
       } finally {
         await snapshot.close();
       }
@@ -114,6 +112,31 @@ Future<void> main(List<String> args) async {
       throw StateError('closed project must reject operations');
     } on ImageSdkException catch (error) {
       _expect(error.code == ImageFailure.closed, 'closed project -> ImageFailure.closed');
+      _expect(error.detail == 'closed.handle', 'detail token closed.handle');
+    }
+    // A non-opaque canvas is refused for JPEG with fidelityLoss (no silent flattening).
+    final ImageProject clearProject = await runtime.fromRgba((
+      width: 1,
+      height: 1,
+      rgba: Uint8List.fromList(<int>[255, 0, 0, 0]),
+    ));
+    try {
+      final ImageSnapshot clearSnapshot = await clearProject.snapshot();
+      try {
+        try {
+          await clearSnapshot.encode(ImageOutput.jpeg);
+          throw StateError('non-opaque JPEG must be rejected');
+        } on ImageSdkException catch (error) {
+          _expect(error.code == ImageFailure.fidelityLoss,
+              'non-opaque JPEG -> ImageFailure.fidelityLoss');
+          _expect(error.detail == 'encode.jpeg.alpha_not_opaque',
+              'detail token encode.jpeg.alpha_not_opaque');
+        }
+      } finally {
+        await clearSnapshot.close();
+      }
+    } finally {
+      await clearProject.close();
     }
   } finally {
     await runtime.close();

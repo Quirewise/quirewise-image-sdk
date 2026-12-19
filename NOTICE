@@ -28,7 +28,7 @@ repository; it does not grant any rights to Quirewise IR or to any other
 upstream component.  Redistribution, publication or external delivery of
 binaries or source packages produced from this repository is therefore NOT
 cleared while the Quirewise IR licence decision is pending; treat this
-repository and its build products as internal local M2 candidates only.
+repository and its build products as internal local candidates only.
 
 PNG encoding and decoding is performed by Quirewise::Image's public pixels
 API, which reaches the standalone Quirewise::Png package transitively.  The

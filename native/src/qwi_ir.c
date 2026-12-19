@@ -1160,6 +1160,10 @@ QwiStatus qwi_open_ir(QwiContext *context, const uint8_t *data, size_t size,
                                "out of memory allocating the project state");
             goto cleanup;
         }
+        qwi__state_set_source(state,
+                              encoding == QWI_IR_TEXT ? (uint32_t)QWI_SOURCE_IR_TEXT
+                                                       : (uint32_t)QWI_SOURCE_IR_BINARY,
+                              0u, 0u);
         if (placement_count > 0u) {
             state->placements = (QwiPlacement *)calloc((size_t)placement_count,
                                                        sizeof(QwiPlacement));

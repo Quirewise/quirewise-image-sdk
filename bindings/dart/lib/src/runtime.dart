@@ -5,7 +5,7 @@
 // the public Dart contract.  No native pointer is
 // exposed: callers work with Dart strings, records and Uint8List values only.
 //
-// Concurrency/lifetime notes (ABI 1, M2):
+// Concurrency/lifetime notes (ABI 1, package 0.2.0):
 //   * The native calls run on the calling isolate and are wrapped in Future
 //     so callers can await them; they are not yet offloaded to a worker
 //     isolate.  Do not call methods of the same runtime concurrently from
@@ -38,15 +38,110 @@ typedef Raster = ({int width, int height, Uint8List rgba});
 /// Project interchange encoding accepted by openIr/saveIr.
 enum IrEncoding { text, binary }
 
-/// Output targets accepted by [ImageSnapshot.encode].  ABI 1 implements PNG;
-/// JPEG is recognised and rejected with ImageFailure.unsupported (alpha is
-/// never silently dropped and no other format is substituted).
+/// Output targets accepted by [ImageSnapshot.encode].
+///
+/// * [png]: lossless static 8-bit RGBA PNG (any alpha allowed).
+/// * [jpeg]: lossy JPEG encoded through Image's public pixels API (RGB input,
+///   the codec's built-in quality/subsampling; no quality control).  JPEG has
+///   no alpha, so the snapshot's rendered canvas must be fully opaque: every
+///   pixel alpha must be 255.  If any pixel has alpha != 255, encode fails
+///   with [ImageFailure.fidelityLoss] (detail `encode.jpeg.alpha_not_opaque`)
+///   and writes nothing; alpha is never dropped, flattened onto a background
+///   or premultiplied, and PNG is never substituted.  The output carries no
+///   EXIF/ICC/XMP/COM metadata and no EXIF orientation; it is encoded in the
+///   canvas's existing top-down orientation.  See
+///   [QuirewiseImageRuntime.encodeDiagnostics].
 enum ImageOutput { png, jpeg }
 
 /// Edit operations accepted by [ImageProject.apply].  ABI 1 implements
 /// grayscale with the exact integer rule (77R + 150G + 29B + 128) >> 8 and
 /// alpha preserved.
 enum ImageOperation { grayscale }
+
+/// Where a project state's pixels came from (mirrors QwiSourceFormat).
+/// Provenance is recorded when a project is opened/created and travels with
+/// the state through edits, undo, crop, rotate and scale; it is not
+/// serialised into QWIR/QWB, so reopening a saved project reports [irText] or
+/// [irBinary].
+enum ImageSource { rgba8, png, jpeg, irText, irBinary }
+
+/// Provenance, loss, metadata/orientation and opacity facts for a snapshot
+/// (mirrors QwiSnapshotDiagnostics).  Use [ImageSnapshot.diagnostics].
+final class SnapshotDiagnostics {
+  const SnapshotDiagnostics({
+    required this.source,
+    required this.lossySource,
+    required this.metadataDiscarded,
+    required this.exifOrientationPresent,
+    required this.exifOrientation,
+    required this.opaque,
+  });
+
+  /// How the state was opened/created (see [ImageSource]).
+  final ImageSource source;
+
+  /// Pixels came from a lossy decode (JPEG).  Stays true across edits of that
+  /// project; an IR reopen reports [ImageSource.irText]/[ImageSource.irBinary]
+  /// and `lossySource == false`.
+  final bool lossySource;
+
+  /// Input carried JPEG APP1..APP15 or COM metadata (EXIF, XMP, ICC, ...) that
+  /// the project does not represent; it was ignored.
+  final bool metadataDiscarded;
+
+  /// EXIF Orientation tag is present with a value in 2..8 (would require a
+  /// transform).  The pixels are NOT rotated: qwi_open_bytes never applies
+  /// EXIF orientation.
+  final bool exifOrientationPresent;
+
+  /// Raw EXIF Orientation tag value 0..8 (0 absent/unreadable); never applied.
+  final int exifOrientation;
+
+  /// Every pixel of the current rendered canvas has alpha 255.  False for any
+  /// alpha != 255, including uncovered transparent canvas pixels.  This is
+  /// exactly the precondition for JPEG export.
+  final bool opaque;
+
+  @override
+  String toString() => 'SnapshotDiagnostics(source: ${source.name}, '
+      'lossySource: $lossySource, metadataDiscarded: $metadataDiscarded, '
+      'exifOrientationPresent: $exifOrientationPresent, '
+      'exifOrientation: $exifOrientation, opaque: $opaque)';
+}
+
+/// Target policy facts for [ImageSnapshot.encode] (mirrors
+/// QwiEncodeDiagnostics).  Stateless; use
+/// [QuirewiseImageRuntime.encodeDiagnostics].
+final class EncodeDiagnostics {
+  const EncodeDiagnostics({
+    required this.target,
+    required this.lossy,
+    required this.requiresOpaque,
+    required this.metadataFree,
+    required this.orientationIgnored,
+  });
+
+  final ImageOutput target;
+
+  /// Target is lossy (JPEG).  PNG is lossless.
+  final bool lossy;
+
+  /// Every rendered alpha must be 255 or encode fails with
+  /// [ImageFailure.fidelityLoss] (JPEG only).
+  final bool requiresOpaque;
+
+  /// Output carries no EXIF/ICC/XMP/COM metadata (PNG: only IHDR/IDAT/IEND;
+  /// JPEG: the codec's JFIF APP0 plus frame/coding segments).
+  final bool metadataFree;
+
+  /// EXIF orientation is neither applied to pixels nor written to the output.
+  final bool orientationIgnored;
+
+  @override
+  String toString() => 'EncodeDiagnostics(target: ${target.name}, lossy: $lossy, '
+      'requiresOpaque: $requiresOpaque, metadataFree: $metadataFree, '
+      'orientationIgnored: $orientationIgnored)';
+}
 
 /// A richer view of an instance including its ascending, unique paint order.
 /// [ImageSnapshot.instances] returns the Dart contract's record form without
@@ -87,6 +182,58 @@ abstract interface class QuirewiseImage {
 abstract interface class ImageProject {
   Future<ImageSnapshot> snapshot();
 
+  /// Crop the canvas to [x, x+width) x [y, y+height) in current pixel
+  /// coordinates (origin top-left, integer pixel edges; no filtering or
+  /// anti-aliasing).
+  ///
+  /// Placements wholly inside keep their binding; those wholly outside are
+  /// dropped; a placement straddling an edge is clipped and rebound to a new
+  /// resource holding the intersected sub-rectangle (placements sharing one
+  /// old resource and the same sub-rectangle share one new resource).  The
+  /// canvas may end up with zero instances and transparent pixels.
+  ///
+  /// Negative origin or zero width/height fails with [ImageFailure.outOfRange]
+  /// (detail `crop.region`); a rectangle extending beyond the canvas (or
+  /// coordinates that do not fit signed 64-bit) fails with
+  /// [ImageFailure.outOfRange] (detail `crop.out_of_bounds`) and is never
+  /// clamped.  On success a new immutable state is published and the previous
+  /// state is undoable.  On failure the project, undo history and existing
+  /// snapshots are unchanged.
+  Future<void> crop({required int x, required int y, required int width, required int height});
+
+  /// Rotate the whole canvas clockwise by `quarterTurns * 90` degrees, where
+  /// `quarterTurns` is 1 (90 CW), 2 (180) or 3 (270 CW).  Every pixel byte
+  /// (including alpha) moves exactly: new local `(nx, ny)` samples the old
+  /// resource at `(x = ny, y = h - 1 - nx)` for 1, `(w - 1 - nx, h - 1 - ny)`
+  /// for 2 and `(x = w - 1 - ny, y = nx)` for 3; canvas and resource
+  /// dimensions swap for 1 and 3.  Sharing and distinct bindings are
+  /// preserved (resource ids stay the same for the rotated resources).
+  ///
+  /// Any other value, including 0, fails with [ImageFailure.outOfRange]
+  /// (detail `rotate.quarters`).  Atomic and undoable like [crop].
+  Future<void> rotate({required int quarterTurns});
+
+  /// Scale the whole canvas and every resource by the exact rational factor
+  /// `numerator / denominator` (both positive; need not be reduced) with
+  /// nearest-neighbour sampling.
+  ///
+  /// Dimensions use `max(1, floor((v * numerator + denominator ~/ 2) /
+  /// denominator))` (nearest, ties up).  Destination index `d` samples source
+  /// `min(v - 1, floor(((2*d + 1) * denominator) / (2 * numerator)))`, i.e.
+  /// the source pixel containing the destination pixel's centre (integer
+  /// upscales replicate pixels; e.g. 16 -> 4 samples 2, 6, 10, 14).
+  /// Placements keep id, order and resource binding; their origin is
+  /// `floor((origin * numerator + denominator ~/ 2) / denominator)`, clamped
+  /// right/down only so `origin + scaled resource size <= canvas size`.
+  /// Sharing and distinct bindings are preserved (resource ids stay the same).
+  ///
+  /// A zero numerator or denominator fails with [ImageFailure.outOfRange]
+  /// (detail `scale.ratio`).  Derived dimensions above the context limits
+  /// fail with [ImageFailure.tooLarge] (`limit.dimension` / `limit.pixels`)
+  /// before anything is allocated or published.  Atomic and undoable like
+  /// [crop].
+  Future<void> scale({required int numerator, required int denominator});
+
   /// Clones the placement [instance] at (x, y) bound to the same resource
   /// object.  The canvas grows to the right/down when needed.  Returns the new
   /// instance id.  Negative offsets fail with ImageFailure.outOfRange.
@@ -113,11 +260,18 @@ abstract interface class ImageSnapshot {
   /// Instances in ascending paint order with their explicit `order` value.
   List<ImageInstance> get instanceDetails;
 
+  /// Provenance, metadata/orientation, loss and opacity diagnostics for this
+  /// snapshot (immutable; repeated calls agree).  Throws
+  /// [ImageFailure.closed] after close().
+  Future<SnapshotDiagnostics> diagnostics();
+
   /// Renders straight RGBA8, top-down, tightly packed, no row padding.
   Future<Raster> render();
 
   /// Encodes the rendered canvas.  PNG is lossless static 8-bit RGBA;
-  /// ImageOutput.jpeg fails with ImageFailure.unsupported in ABI 1.
+  /// ImageOutput.jpeg is lossy and allowed only when every rendered pixel is
+  /// opaque (alpha == 255); otherwise it fails with ImageFailure.fidelityLoss
+  /// and writes nothing (see [ImageOutput]).
   Future<Uint8List> encode(ImageOutput target);
 
   /// Serialises a self-contained QWIR text or QWB binary project preserving
@@ -142,6 +296,21 @@ int _outputCode(ImageOutput output) => switch (output) {
 int _operationCode(ImageOperation operation) => switch (operation) {
       ImageOperation.grayscale => qwiOperationGrayscale,
     };
+
+const int _int64Min = -9223372036854775808;
+const int _int64Max = 9223372036854775807;
+const int _u32Max = 4294967295;
+
+Never _rangeFailure(String operation, String detail, String message) {
+  throw ImageSdkError(
+    code: ImageFailure.outOfRange,
+    operation: operation,
+    message: message,
+    detail: detail,
+    status: qwiEOutOfRange,
+    statusName: 'out_of_range',
+  );
+}
 
 /// The concrete runtime: loads a native library from an explicit path, checks
 /// ABI identity/layout, and owns one native context.
@@ -197,7 +366,7 @@ class QuirewiseImageRuntime implements QuirewiseImage {
   /// Native ABI major (1 for this package).
   int get abiVersion => _native.abiVersion;
 
-  /// Native release version reported by qwi_abi_check() (e.g. "0.1.0").
+  /// Native release version reported by qwi_abi_check() (e.g. "0.2.0").
   String get versionString => _native.versionString;
 
   /// True once [close] has run.
@@ -207,6 +376,23 @@ class QuirewiseImageRuntime implements QuirewiseImage {
   /// implemented and tested in this build are listed; absence means "not
   /// supported in ABI 1".  A fresh unmodifiable list is returned per call.
   List<String> get capabilities => _native.capabilities();
+
+  /// Stateless facts about what [ImageSnapshot.encode] does for [target]:
+  /// whether the target is lossy, whether it requires opaque pixels, whether
+  /// it writes metadata, and that EXIF orientation is ignored.  Does not use
+  /// or close the native context, so it may be called at any time.
+  EncodeDiagnostics encodeDiagnostics(ImageOutput target) {
+    final ({int format, int flags}) raw =
+        _native.encodeDiagnostics(_outputCode(target));
+    final int flags = raw.flags;
+    return EncodeDiagnostics(
+      target: target,
+      lossy: (flags & qwiEncodeInfoLossy) != 0,
+      requiresOpaque: (flags & qwiEncodeInfoRequiresOpaque) != 0,
+      metadataFree: (flags & qwiEncodeInfoMetadataFree) != 0,
+      orientationIgnored: (flags & qwiEncodeInfoOrientationIgnored) != 0,
+    );
+  }
 
   void _ensureOpen(String operation) {
     if (_closed) {
@@ -309,6 +495,55 @@ class _QwiImageProject implements ImageProject {
   }
 
   @override
+  Future<void> crop(
+      {required int x,
+      required int y,
+      required int width,
+      required int height}) async {
+    _ensureUsable('project.crop');
+    if (x < _int64Min || y < _int64Min) {
+      _rangeFailure('project.crop', 'crop.region',
+          'crop origin ($x, $y) is below the signed 64-bit pixel coordinate range');
+    }
+    if (x > _int64Max || y > _int64Max) {
+      _rangeFailure('project.crop', 'crop.out_of_bounds',
+          'crop origin ($x, $y) is beyond the signed 64-bit pixel coordinate range '
+          'and cannot lie inside the canvas');
+    }
+    if (width < 0 || width > _u32Max || height < 0 || height > _u32Max) {
+      _rangeFailure('project.crop', 'crop.region',
+          'crop width and height must fit an unsigned 32-bit dimension '
+          '(got ${width}x$height)');
+    }
+    _runtime._native.crop(_native, x, y, width, height);
+  }
+
+  @override
+  Future<void> rotate({required int quarterTurns}) async {
+    _ensureUsable('project.rotate');
+    if (quarterTurns < 0 || quarterTurns > _u32Max) {
+      _rangeFailure('project.rotate', 'rotate.quarters',
+          'quarterTurns must fit an unsigned 32-bit value (1, 2 or 3 are accepted; '
+          'got $quarterTurns)');
+    }
+    _runtime._native.rotate(_native, quarterTurns);
+  }
+
+  @override
+  Future<void> scale({required int numerator, required int denominator}) async {
+    _ensureUsable('project.scale');
+    if (numerator < 0 || numerator > _u32Max) {
+      _rangeFailure('project.scale', 'scale.ratio',
+          'scale numerator must fit an unsigned 32-bit value (got $numerator)');
+    }
+    if (denominator < 0 || denominator > _u32Max) {
+      _rangeFailure('project.scale', 'scale.ratio',
+          'scale denominator must fit an unsigned 32-bit value (got $denominator)');
+    }
+    _runtime._native.scale(_native, numerator, denominator);
+  }
+
+  @override
   Future<String> duplicate(String instance, {required int x, required int y}) async {
     _ensureUsable('project.duplicate');
     final NativeInstance created =
@@ -403,6 +638,45 @@ class _QwiImageSnapshot implements ImageSnapshot {
 
   @override
   List<ImageInstance> get instanceDetails => _details;
+
+  @override
+  Future<SnapshotDiagnostics> diagnostics() async {
+    _ensureUsable('snapshot.diagnostics');
+    final ({int flags, int sourceFormat, int exifOrientation}) raw =
+        _runtime._native.snapshotDiagnostics(_native);
+    final ImageSource source;
+    switch (raw.sourceFormat) {
+      case qwiSourceRgba8:
+        source = ImageSource.rgba8;
+      case qwiSourcePng:
+        source = ImageSource.png;
+      case qwiSourceJpeg:
+        source = ImageSource.jpeg;
+      case qwiSourceIrText:
+        source = ImageSource.irText;
+      case qwiSourceIrBinary:
+        source = ImageSource.irBinary;
+      default:
+        throw ImageSdkError(
+          code: ImageFailure.internal,
+          operation: 'qwi_snapshot_diagnostics',
+          message: 'native snapshot diagnostics reported unknown source_format '
+              '${raw.sourceFormat}',
+          detail: 'internal.state',
+          status: qwiEInternal,
+          statusName: 'internal',
+        );
+    }
+    final int flags = raw.flags;
+    return SnapshotDiagnostics(
+      source: source,
+      lossySource: (flags & qwiSnapshotInfoLossySource) != 0,
+      exifOrientationPresent: (flags & qwiSnapshotInfoExifOrientation) != 0,
+      metadataDiscarded: (flags & qwiSnapshotInfoMetadataDiscarded) != 0,
+      opaque: (flags & qwiSnapshotInfoOpaque) != 0,
+      exifOrientation: raw.exifOrientation,
+    );
+  }
 
   @override
   Future<Raster> render() async {

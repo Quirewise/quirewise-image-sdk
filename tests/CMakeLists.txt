@@ -66,6 +66,8 @@ qwi_register_c_test(qwi_lifecycle_test)
 qwi_register_c_test(qwi_png_test)
 qwi_register_c_test(qwi_edit_test)
 qwi_register_c_test(qwi_ir_test)
+qwi_register_c_test(qwi_jpeg_test)
+qwi_register_c_test(qwi_transform_test)
 
 # Wrong-library fakes for the real Dart FFI loader tests.  These are test
 # artefacts only: they are NOT installed and never linked into the SDK.

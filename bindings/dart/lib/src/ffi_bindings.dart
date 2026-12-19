@@ -218,6 +218,38 @@ final class QwiCapability extends Struct {
   external Pointer<Utf8> summary;
 }
 
+/// QwiSnapshotDiagnostics (M3, 16 bytes): provenance/loss/metadata/orientation
+/// facts and current-canvas opacity for a snapshot.
+final class QwiSnapshotDiagnostics extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int flags;
+
+  @Uint32()
+  external int sourceFormat;
+
+  @Uint32()
+  external int exifOrientation;
+}
+
+/// QwiEncodeDiagnostics (M3, 16 bytes): target loss/opaque/metadata/orientation
+/// policy facts for qwi_encode().
+final class QwiEncodeDiagnostics extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int format;
+
+  @Uint32()
+  external int flags;
+
+  @Uint32()
+  external int reserved;
+}
+
 // ---------------------------------------------------------------------------
 // Native/Dart function signature pairs
 // ---------------------------------------------------------------------------
@@ -282,6 +314,18 @@ typedef _BufferInfoC = Int32 Function(Pointer<QwiBuffer>, Pointer<QwiBufferInfo>
 typedef _BufferInfoD = int Function(Pointer<QwiBuffer>, Pointer<QwiBufferInfo>);
 typedef _BufferReleaseC = Void Function(Pointer<QwiBuffer>);
 typedef _BufferReleaseD = void Function(Pointer<QwiBuffer>);
+typedef _CropC = Int32 Function(Pointer<QwiProject>, Int64, Int64, Uint32, Uint32);
+typedef _CropD = int Function(Pointer<QwiProject>, int, int, int, int);
+typedef _RotateC = Int32 Function(Pointer<QwiProject>, Uint32);
+typedef _RotateD = int Function(Pointer<QwiProject>, int);
+typedef _ScaleC = Int32 Function(Pointer<QwiProject>, Uint32, Uint32);
+typedef _ScaleD = int Function(Pointer<QwiProject>, int, int);
+typedef _SnapshotDiagnosticsC = Int32 Function(
+    Pointer<QwiSnapshot>, Pointer<QwiSnapshotDiagnostics>);
+typedef _SnapshotDiagnosticsD = int Function(
+    Pointer<QwiSnapshot>, Pointer<QwiSnapshotDiagnostics>);
+typedef _EncodeDiagnosticsC = Int32 Function(Int32, Pointer<QwiEncodeDiagnostics>);
+typedef _EncodeDiagnosticsD = int Function(int, Pointer<QwiEncodeDiagnostics>);
 
 // ---------------------------------------------------------------------------
 // Small allocation helpers
@@ -335,6 +379,8 @@ String _statusToken(int status) {
       return 'not_found';
     case qwiEOutOfRange:
       return 'out_of_range';
+    case qwiEFidelity:
+      return 'fidelity';
     default:
       return 'unknown';
   }
@@ -378,6 +424,11 @@ class QuirewiseNativeLibrary {
     required _BufferDataD bufferDataFn,
     required _BufferInfoD bufferInfoFn,
     required _BufferReleaseD bufferReleaseFn,
+    required _CropD cropFn,
+    required _RotateD rotateFn,
+    required _ScaleD scaleFn,
+    required _SnapshotDiagnosticsD snapshotDiagnosticsFn,
+    required _EncodeDiagnosticsD encodeDiagnosticsFn,
   })  : _abiCheckFn = abiCheckFn,
         _capabilitiesFn = capabilitiesFn,
         _errorGetFn = errorGetFn,
@@ -398,7 +449,12 @@ class QuirewiseNativeLibrary {
         _saveIrFn = saveIrFn,
         _bufferDataFn = bufferDataFn,
         _bufferInfoFn = bufferInfoFn,
-        _bufferReleaseFn = bufferReleaseFn;
+        _bufferReleaseFn = bufferReleaseFn,
+        _cropFn = cropFn,
+        _rotateFn = rotateFn,
+        _scaleFn = scaleFn,
+        _snapshotDiagnosticsFn = snapshotDiagnosticsFn,
+        _encodeDiagnosticsFn = encodeDiagnosticsFn;
 
   /// Absolute path of the explicitly loaded native library.
   final String libraryPath;
@@ -433,6 +489,11 @@ class QuirewiseNativeLibrary {
   final _BufferDataD _bufferDataFn;
   final _BufferInfoD _bufferInfoFn;
   final _BufferReleaseD _bufferReleaseFn;
+  final _CropD _cropFn;
+  final _RotateD _rotateFn;
+  final _ScaleD _scaleFn;
+  final _SnapshotDiagnosticsD _snapshotDiagnosticsFn;
+  final _EncodeDiagnosticsD _encodeDiagnosticsFn;
 
   Pointer<QwiContext>? _context;
   bool _closed = false;
@@ -440,7 +501,7 @@ class QuirewiseNativeLibrary {
 
   bool get isClosed => _closed;
 
-  /// Native release version reported by qwi_abi_check() (e.g. "0.1.0").
+  /// Native release version reported by qwi_abi_check() (e.g. "0.2.0").
   String get versionString => _reportedVersion;
 
   // -- Loading --------------------------------------------------------------
@@ -614,6 +675,18 @@ class QuirewiseNativeLibrary {
       bufferReleaseFn: bind<_BufferReleaseD>('qwi_buffer_release',
           () => library.lookupFunction<_BufferReleaseC, _BufferReleaseD>(
               'qwi_buffer_release')),
+      cropFn: bind<_CropD>('qwi_crop',
+          () => library.lookupFunction<_CropC, _CropD>('qwi_crop')),
+      rotateFn: bind<_RotateD>('qwi_rotate',
+          () => library.lookupFunction<_RotateC, _RotateD>('qwi_rotate')),
+      scaleFn: bind<_ScaleD>('qwi_scale',
+          () => library.lookupFunction<_ScaleC, _ScaleD>('qwi_scale')),
+      snapshotDiagnosticsFn: bind<_SnapshotDiagnosticsD>('qwi_snapshot_diagnostics',
+          () => library.lookupFunction<_SnapshotDiagnosticsC, _SnapshotDiagnosticsD>(
+              'qwi_snapshot_diagnostics')),
+      encodeDiagnosticsFn: bind<_EncodeDiagnosticsD>('qwi_encode_diagnostics',
+          () => library.lookupFunction<_EncodeDiagnosticsC, _EncodeDiagnosticsD>(
+              'qwi_encode_diagnostics')),
     );
 
     // Step 4: structure size/alignment gate and library identity confirmation.
@@ -675,6 +748,8 @@ class QuirewiseNativeLibrary {
     final int instanceInfoSize = sizeOf<QwiInstanceInfo>();
     final int bufferInfoSize = sizeOf<QwiBufferInfo>();
     final int capabilitySize = sizeOf<QwiCapability>();
+    final int snapshotDiagnosticsSize = sizeOf<QwiSnapshotDiagnostics>();
+    final int encodeDiagnosticsSize = sizeOf<QwiEncodeDiagnostics>();
 
     final bool sizesMatch = contextOptionsSize == 48 &&
         abiInfoSize == 40 &&
@@ -682,7 +757,9 @@ class QuirewiseNativeLibrary {
         errorInfoSize == 40 &&
         instanceInfoSize == 544 &&
         bufferInfoSize == 24 &&
-        capabilitySize == 16;
+        capabilitySize == 16 &&
+        snapshotDiagnosticsSize == 16 &&
+        encodeDiagnosticsSize == 16;
     if (!sizesMatch) {
       throw QuirewiseIncompatibleLibraryException(
         path: libraryPath,
@@ -692,7 +769,9 @@ class QuirewiseNativeLibrary {
             '(sizes: options=$contextOptionsSize abiInfo=$abiInfoSize '
             'abiCheck=$abiCheckSize errorInfo=$errorInfoSize '
             'instanceInfo=$instanceInfoSize bufferInfo=$bufferInfoSize '
-            'capability=$capabilitySize); this binding supports 64-bit targets only',
+            'capability=$capabilitySize snapshotDiagnostics=$snapshotDiagnosticsSize '
+            'encodeDiagnostics=$encodeDiagnosticsSize); this binding supports 64-bit '
+            'targets only',
       );
     }
 
@@ -1234,6 +1313,82 @@ class QuirewiseNativeLibrary {
         );
       }
       return _takeBuffer(buffer).bytes;
+    } finally {
+      calloc.free(out);
+    }
+  }
+
+  // -- M3 transforms and diagnostics ----------------------------------------
+
+  void crop(Pointer<QwiProject> project, int x, int y, int width, int height) {
+    final int status = _cropFn(project, x, y, width, height);
+    if (status != qwiOk) {
+      _throwNativeError();
+    }
+  }
+
+  void rotate(Pointer<QwiProject> project, int quarterTurns) {
+    final int status = _rotateFn(project, quarterTurns);
+    if (status != qwiOk) {
+      _throwNativeError();
+    }
+  }
+
+  void scale(Pointer<QwiProject> project, int numerator, int denominator) {
+    final int status = _scaleFn(project, numerator, denominator);
+    if (status != qwiOk) {
+      _throwNativeError();
+    }
+  }
+
+  ({int flags, int sourceFormat, int exifOrientation}) snapshotDiagnostics(
+      Pointer<QwiSnapshot> snapshot) {
+    final Pointer<QwiSnapshotDiagnostics> out = calloc<QwiSnapshotDiagnostics>();
+    try {
+      final int status = _snapshotDiagnosticsFn(snapshot, out);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final QwiSnapshotDiagnostics d = out.ref;
+      if (d.structSize != sizeOf<QwiSnapshotDiagnostics>()) {
+        throw ImageSdkError(
+          code: ImageFailure.internal,
+          operation: 'qwi_snapshot_diagnostics',
+          message: 'native snapshot diagnostics reported struct_size ${d.structSize}',
+          detail: 'internal.state',
+          status: qwiEInternal,
+          statusName: 'internal',
+        );
+      }
+      return (
+        flags: d.flags,
+        sourceFormat: d.sourceFormat,
+        exifOrientation: d.exifOrientation,
+      );
+    } finally {
+      calloc.free(out);
+    }
+  }
+
+  ({int format, int flags}) encodeDiagnostics(int target) {
+    final Pointer<QwiEncodeDiagnostics> out = calloc<QwiEncodeDiagnostics>();
+    try {
+      final int status = _encodeDiagnosticsFn(target, out);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final QwiEncodeDiagnostics d = out.ref;
+      if (d.structSize != sizeOf<QwiEncodeDiagnostics>()) {
+        throw ImageSdkError(
+          code: ImageFailure.internal,
+          operation: 'qwi_encode_diagnostics',
+          message: 'native encode diagnostics reported struct_size ${d.structSize}',
+          detail: 'internal.state',
+          status: qwiEInternal,
+          statusName: 'internal',
+        );
+      }
+      return (format: d.format, flags: d.flags);
     } finally {
       calloc.free(out);
     }

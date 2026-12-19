@@ -93,6 +93,125 @@ QwiStatus qwi_render(const QwiSnapshot *snapshot, QwiBuffer **out_buffer)
     return QWI_OK;
 }
 
+static int qwi_rgba_all_opaque(const uint8_t *rgba, size_t pixel_count, size_t *out_bad_index)
+{
+    size_t index;
+
+    for (index = 0u; index < pixel_count; index++) {
+        if (rgba[index * 4u + 3u] != 255u) {
+            if (out_bad_index != NULL) {
+                *out_bad_index = index;
+            }
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/*
+ * JPEG export: opaque rendered canvases only.  Any alpha != 255 is a
+ * fidelity error and nothing is encoded (no drop, flatten or premultiply).
+ * RGB24 goes to Image's public pixels encoder; the result is lossy at the
+ * codec's built-in quality and carries no EXIF/ICC/XMP/COM metadata.
+ */
+static QwiStatus qwi_encode_jpeg(QwiSnapshotObj *object, const QwiState *state, uint8_t *rgba,
+                                 QwiBuffer **out_buffer)
+{
+    const size_t pixel_count = (size_t)state->width * (size_t)state->height;
+    size_t bad_index = 0u;
+    size_t rgb_size;
+    uint8_t *rgb;
+    size_t index;
+    QwImagePixels pixels;
+    QwImagePixelsEncodeOptions options;
+    QwStatus image_status;
+    uint8_t *jpeg = NULL;
+    size_t jpeg_size = 0u;
+    QwiBuffer *buffer;
+
+    if (!qwi_rgba_all_opaque(rgba, pixel_count, &bad_index)) {
+        const uint32_t bad_x = (uint32_t)(bad_index % (size_t)state->width);
+        const uint32_t bad_y = (uint32_t)(bad_index / (size_t)state->width);
+        const uint8_t bad_alpha = rgba[bad_index * 4u + 3u];
+
+        free(rgba);
+        return qwi__fail(QWI_E_FIDELITY, QWI_ERROR_FIDELITY_LOSS,
+                         "encode.jpeg.alpha_not_opaque",
+                         "JPEG export requires every rendered pixel to be opaque (alpha == "
+                         "255); pixel (%u, %u) has alpha %u.  Alpha is never dropped, "
+                         "flattened onto a background or premultiplied; nothing was encoded",
+                         (unsigned)bad_x, (unsigned)bad_y, (unsigned)bad_alpha);
+    }
+    rgb_size = pixel_count * 3u;
+    rgb = (uint8_t *)malloc(rgb_size);
+    if (rgb == NULL) {
+        free(rgba);
+        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                         "out of memory building %llu RGB24 bytes for JPEG encoding",
+                         (unsigned long long)rgb_size);
+    }
+    for (index = 0u; index < pixel_count; index++) {
+        rgb[index * 3u + 0u] = rgba[index * 4u + 0u];
+        rgb[index * 3u + 1u] = rgba[index * 4u + 1u];
+        rgb[index * 3u + 2u] = rgba[index * 4u + 2u];
+    }
+    free(rgba);
+
+    memset(&pixels, 0, sizeof(pixels));
+    pixels.pixels = rgb;
+    pixels.stride = (size_t)state->width * 3u;
+    pixels.size = pixels.stride * (size_t)state->height;
+    pixels.width = state->width;
+    pixels.height = state->height;
+    pixels.format = QWIMAGE_PIXEL_RGB24;
+
+    qwimage_pixels_encode_options_init(&options);
+    options.max_pixels = (size_t)object->context->max_pixels;
+    options.max_encoded_bytes = (size_t)object->context->max_encoded_bytes;
+    image_status =
+        qwimage_pixels_encode_ex(&pixels, QWIMAGE_ENCODE_JPEG, &jpeg, &jpeg_size, &options);
+    free(rgb);
+    if (image_status != QW_STATUS_OK) {
+        qwimage_pixels_buffer_release(jpeg);
+        switch (image_status) {
+        case QW_STATUS_ERR_OUT_OF_MEMORY:
+            return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                             "image encoder ran out of memory while encoding JPEG");
+        case QW_STATUS_ERR_RESOURCE_LIMIT:
+            return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "limit.encoded_bytes",
+                             "JPEG output exceeds the configured max_encoded_bytes or the "
+                             "encoder's pixel limit");
+        case QW_STATUS_ERR_UNSUPPORTED:
+            return qwi__fail(QWI_E_UNSUPPORTED, QWI_ERROR_UNSUPPORTED, "encode.unsupported",
+                             "the linked image encoder does not support JPEG output for this "
+                             "request (JPEG-capable Image build required)");
+        case QW_STATUS_ERR_CANCELLED:
+            return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                             "unexpected cancellation status from the JPEG encoder");
+        case QW_STATUS_ERR_INVALID_ARGUMENT:
+        default:
+            return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                             "unexpected JPEG encoder status %d", (int)image_status);
+        }
+    }
+    if ((uint64_t)jpeg_size > object->context->max_encoded_bytes) {
+        qwimage_pixels_buffer_release(jpeg);
+        return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "limit.encoded_bytes",
+                         "encoded JPEG is %llu bytes, above the configured max_encoded_bytes "
+                         "of %llu",
+                         (unsigned long long)jpeg_size,
+                         (unsigned long long)object->context->max_encoded_bytes);
+    }
+    buffer = qwi__buffer_new(object->context, jpeg, jpeg_size, (uint32_t)QWI_BUFFER_JPEG,
+                             state->width, state->height, qwimage_pixels_buffer_release,
+                             jpeg);
+    if (buffer == NULL) {
+        return qwi__last_status();
+    }
+    *out_buffer = buffer;
+    return QWI_OK;
+}
+
 QwiStatus qwi_encode(const QwiSnapshot *snapshot, QwiOutputFormat target,
                      QwiBuffer **out_buffer)
 {
@@ -115,13 +234,8 @@ QwiStatus qwi_encode(const QwiSnapshot *snapshot, QwiOutputFormat target,
     *out_buffer = NULL;
     if (target != QWI_OUTPUT_PNG && target != QWI_OUTPUT_JPEG) {
         return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "argument.enum",
-                         "unknown encode target value %d (supported: PNG)",
+                         "unknown encode target value %d (supported: PNG, JPEG)",
                          (int)target);
-    }
-    if (target == QWI_OUTPUT_JPEG) {
-        return qwi__fail(QWI_E_UNSUPPORTED, QWI_ERROR_UNSUPPORTED, "encode.jpeg.unsupported",
-                         "JPEG output is not implemented in ABI 1; the SDK never drops alpha "
-                         "or silently substitutes another format — request PNG instead");
     }
     object = (QwiSnapshotObj *)qwi__resolve_handle(snapshot, QWI_HANDLE_SNAPSHOT);
     if (object == NULL) {
@@ -131,6 +245,9 @@ QwiStatus qwi_encode(const QwiSnapshot *snapshot, QwiOutputFormat target,
     status = qwi_state_render(state, &rgba);
     if (status != QWI_OK) {
         return status;
+    }
+    if (target == QWI_OUTPUT_JPEG) {
+        return qwi_encode_jpeg(object, state, rgba, out_buffer);
     }
 
     memset(&pixels, 0, sizeof(pixels));
@@ -235,4 +352,128 @@ void qwi_buffer_release(QwiBuffer *buffer)
 {
     qwi__error_reset("qwi_buffer_release");
     qwi__release_handle(buffer, QWI_HANDLE_BUFFER);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Diagnostics (M3)                                                          */
+/* ------------------------------------------------------------------------- */
+
+/* Check whether every pixel of the canvas ends with alpha 255.  Uses a
+ * one-byte-per-pixel alpha coverage buffer: uncovered pixels stay 0 and are
+ * therefore not opaque.  Returns 0 only when the temporary buffer cannot be
+ * allocated. */
+static int qwi_state_all_opaque(const QwiState *state, int *out_opaque)
+{
+    const size_t pixel_count = (size_t)state->width * (size_t)state->height;
+    uint8_t *alpha = (uint8_t *)calloc(1u, pixel_count);
+    uint32_t index;
+    size_t position;
+
+    *out_opaque = 0;
+    if (alpha == NULL) {
+        return 0;
+    }
+    for (index = 0u; index < state->placement_count; index++) {
+        const QwiPlacement *placement = &state->placements[index];
+        const QwiResource *resource = placement->resource;
+        uint32_t row;
+        uint32_t column;
+
+        if (resource == NULL || placement->x < 0 || placement->y < 0 ||
+            (uint64_t)placement->x + (uint64_t)resource->width > (uint64_t)state->width ||
+            (uint64_t)placement->y + (uint64_t)resource->height > (uint64_t)state->height) {
+            continue; /* defensive: validated states never reach this */
+        }
+        for (row = 0u; row < resource->height; row++) {
+            const uint8_t *source =
+                resource->rgba + (size_t)row * (size_t)resource->width * 4u + 3u;
+            uint8_t *target =
+                alpha + (size_t)(placement->y + (int64_t)row) * (size_t)state->width +
+                (size_t)placement->x;
+            for (column = 0u; column < resource->width; column++) {
+                target[column] = source[(size_t)column * 4u];
+            }
+        }
+    }
+    *out_opaque = 1;
+    for (position = 0u; position < pixel_count; position++) {
+        if (alpha[position] != 255u) {
+            *out_opaque = 0;
+            break;
+        }
+    }
+    free(alpha);
+    return 1;
+}
+
+QwiStatus qwi_snapshot_diagnostics(const QwiSnapshot *snapshot,
+                                   QwiSnapshotDiagnostics *out_info)
+{
+    QwiSnapshotObj *object;
+    const QwiState *state;
+    int opaque = 0;
+    uint32_t flags = 0u;
+
+    qwi__error_reset("qwi_snapshot_diagnostics");
+    if (out_info == NULL) {
+        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "argument.null",
+                         "qwi_snapshot_diagnostics requires a non-NULL out_info");
+    }
+    memset(out_info, 0, sizeof(*out_info));
+    object = (QwiSnapshotObj *)qwi__resolve_handle(snapshot, QWI_HANDLE_SNAPSHOT);
+    if (object == NULL) {
+        return qwi__last_status();
+    }
+    state = object->state;
+    if (!qwi_state_all_opaque(state, &opaque)) {
+        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                         "out of memory allocating the opacity check buffer for %ux%u "
+                         "diagnostics",
+                         (unsigned)state->width, (unsigned)state->height);
+    }
+    if (state->source.format == (uint32_t)QWI_SOURCE_JPEG) {
+        flags |= QWI_SNAPSHOT_INFO_LOSSY_SOURCE;
+    }
+    if (state->source.exif_orientation >= 2u && state->source.exif_orientation <= 8u) {
+        flags |= QWI_SNAPSHOT_INFO_EXIF_ORIENTATION;
+    }
+    if (state->source.metadata_discarded != 0u) {
+        flags |= QWI_SNAPSHOT_INFO_METADATA_DISCARDED;
+    }
+    if (opaque) {
+        flags |= QWI_SNAPSHOT_INFO_OPAQUE;
+    }
+    out_info->struct_size = (uint32_t)sizeof(*out_info);
+    out_info->flags = flags;
+    out_info->source_format = state->source.format;
+    out_info->exif_orientation = state->source.exif_orientation;
+    return QWI_OK;
+}
+
+QwiStatus qwi_encode_diagnostics(QwiOutputFormat target, QwiEncodeDiagnostics *out_info)
+{
+    qwi__error_reset("qwi_encode_diagnostics");
+    if (out_info == NULL) {
+        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "argument.null",
+                         "qwi_encode_diagnostics requires a non-NULL out_info");
+    }
+    memset(out_info, 0, sizeof(*out_info));
+    switch (target) {
+    case QWI_OUTPUT_PNG:
+        out_info->format = (uint32_t)QWI_OUTPUT_PNG;
+        out_info->flags = QWI_ENCODE_INFO_METADATA_FREE | QWI_ENCODE_INFO_ORIENTATION_IGNORED;
+        break;
+    case QWI_OUTPUT_JPEG:
+        out_info->format = (uint32_t)QWI_OUTPUT_JPEG;
+        out_info->flags = QWI_ENCODE_INFO_LOSSY | QWI_ENCODE_INFO_REQUIRES_OPAQUE |
+                          QWI_ENCODE_INFO_METADATA_FREE | QWI_ENCODE_INFO_ORIENTATION_IGNORED;
+        break;
+    default:
+        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "argument.enum",
+                         "unknown encode target value %d (supported: PNG, JPEG)",
+                         (int)target);
+    }
+    out_info->struct_size = (uint32_t)sizeof(*out_info);
+    out_info->reserved = 0u;
+    return QWI_OK;
 }

@@ -280,7 +280,21 @@ QwiState *qwi__state_new(const char *canvas_id, uint32_t width, uint32_t height)
     state->height = height;
     state->placement_count = 0u;
     state->placements = NULL;
+    state->source.format = (uint32_t)QWI_SOURCE_RGBA8;
+    state->source.exif_orientation = 0u;
+    state->source.metadata_discarded = 0u;
     return state;
+}
+
+void qwi__state_set_source(QwiState *state, uint32_t format, uint32_t exif_orientation,
+                           uint32_t metadata_discarded)
+{
+    if (state == NULL) {
+        return;
+    }
+    state->source.format = format;
+    state->source.exif_orientation = exif_orientation;
+    state->source.metadata_discarded = metadata_discarded;
 }
 
 void qwi__state_ref(QwiState *state)
@@ -320,6 +334,7 @@ QwiState *qwi__state_clone(const QwiState *source)
     if (copy == NULL) {
         return NULL;
     }
+    copy->source = source->source;
     if (source->placement_count == 0u) {
         return copy;
     }

@@ -4,10 +4,10 @@
 
 | Thing | Version in this round | Notes |
 |---|---|---|
-| Product `quirewise-image-sdk` | 0.1.0 | M2 candidate, internal; no publish |
+| Product `quirewise-image-sdk` | 0.2.0 | M3 slice (ABI still 1), internal; no publish |
 | Native library `quirewise_image_sdk` | **ABI major 1** (`QWI_ABI_VERSION`) | independent of PDF SDK, Image, Pixel and IR ABIs |
-| Native release version | 0.1.0 (`qwi_version_string`, `QwiAbiInfo`) | release number distinct from ABI major |
-| Dart package `quirewise_image` | 0.1.0, SDK `^3.11.0` | `ffi ^2.1.0`; tested with Dart 3.11.5 |
+| Native release version | 0.2.0 (`qwi_version_string`, `QwiAbiInfo`) | release number distinct from ABI major; M2 was 0.1.0 |
+| Dart package `quirewise_image` | 0.2.0, SDK `^3.11.0` | `ffi ^2.1.0`; tested with Dart 3.11.5 |
 | QWIR image dialect | `org.quirewise.image` version 1 | `Canvas`, `Rgba8Image`, `Placement`; module `image` |
 | QWIR text / QWB binary | prototype 0.1 / 0.1 | produced by linked Quirewise IR 0.1.0; not frozen |
 | `Quirewise::Image` | 0.10.0 | must be built with `QUIREWISE_IMAGE_BUILD_IR_DIALECT=ON` |
@@ -52,7 +52,7 @@ before the gate). The test suite covers a real non-SDK shared library, a fake
 reporting ABI 99, a fake reporting ABI 1 with the wrong identity, a missing
 path, a non-library text file and an empty path (argument error).
 
-## Exported symbols (29)
+## Exported symbols (34)
 
 `nm -D --defined-only libquirewise_image_sdk.so` in the tested shared build
 returns exactly these symbols, all beginning with `qwi_`; no upstream `qw_*`,
@@ -73,6 +73,13 @@ qwi_snapshot            qwi_snapshot_release    qwi_status_name
 qwi_undo                qwi_version_string
 ```
 
+0.2.0 (M3 slice, ABI major still 1) appends exactly five symbols:
+`qwi_crop`, `qwi_rotate`, `qwi_scale`, `qwi_snapshot_diagnostics`,
+`qwi_encode_diagnostics`. The version script (`native/cmake/quirewise_image_sdk.map`)
+and Windows `.def` list all 34. Bindings loading 0.2.0 must eagerly resolve
+them; a 0.1.0 library missing these symbols is rejected as an incomplete
+required-symbol set (no optional probing), consistent with the rule below.
+
 `native/cmake/quirewise_image_sdk.map` (Linux link options) and
 `native/cmake/quirewise_image_sdk.def` (Windows `LIBRARY
 quirewise_image_sdk`) are the export lists. Keeping them in sync with the
@@ -84,7 +91,7 @@ expected `qwi_*` set.
 | Build | Library file | Notes |
 |---|---|---|
 | static (`-DQUIREWISE_IMAGE_SDK_BUILD_SHARED=OFF`, default) | `lib/libquirewise_image_sdk.a` (Linux); `lib/libquirewise_image_sdk.a` (MinGW) | default build; consumers resolve Quirewise dependencies through their CMake targets |
-| shared (`-DQUIREWISE_IMAGE_SDK_BUILD_SHARED=ON`) | Linux: `lib/libquirewise_image_sdk.so` → `.so.1` → `.so.0.1.0`; Windows (not tested): `quirewise_image_sdk.dll` + import library | `SOVERSION 1`, `VERSION 0.1.0`; `DT_RPATH` includes `$ORIGIN` and dependency library directories |
+| shared (`-DQUIREWISE_IMAGE_SDK_BUILD_SHARED=ON`) | Linux: `lib/libquirewise_image_sdk.so` → `.so.1` → `.so.0.2.0`; Windows (not tested): `quirewise_image_sdk.dll` + import library | `SOVERSION 1`, `VERSION 0.2.0`; `DT_RPATH` includes `$ORIGIN` and dependency library directories |
 
 Install prefix layout (both variants):
 
@@ -138,19 +145,49 @@ For ABI 1:
   not move. New status codes / error categories may only be appended in a
   compatible revision; adding a new field or changing any public structure
   size/alignment requires a new ABI major (the layout gate then rejects the old
-  binding from `qwi_abi_check` before any structure is used).
+  binding from `qwi_abi_check` before any structure is used). 0.2.0 followed
+  this rule: `QWI_E_FIDELITY = 13` and `QWI_BUFFER_JPEG = 5` were appended and
+  `QwiSnapshotDiagnostics` / `QwiEncodeDiagnostics` (16 bytes, 4-byte
+  alignment) were added as **new** structures; the seven structures checked
+  by `qwi_abi_check` (`QwiContextOptions`, `QwiAbiInfo`, `QwiAbiCheck`,
+  `QwiErrorInfo`, `QwiInstanceInfo`, `QwiBufferInfo`, `QwiCapability`) are
+  byte-for-byte unchanged. The new diagnostics structures are validated by
+  their `struct_size` fields and the Dart binding's Dart-side size gate, not
+  by `qwi_abi_check`.
 * New public symbols may be added; all public names start with `qwi_`.
 * Required-symbol resolution is eager. A binding built for a newer minor
   revision cannot load an older library that lacks a newly required symbol; it
   must report the missing symbol, not probe optional symbols. The Dart binding
   follows this rule.
 * ABI major is independent of product release numbers. The product version
-  (0.1.x) and the QWIR/QWB prototype wire format versions are separate; the
+  (0.1.x M2, 0.2.x M3 slice) and the QWIR/QWB prototype wire format versions are separate; the
   wire formats are not frozen standards (see [QWIR.md](QWIR.md)).
 * Optional dialect target `Quirewise::ImageIr` is a separate library from
   `Quirewise::Image`; its exported symbol is `qwir_image_register_dialect`
   with the C signature in `include/quirewise/image/image_ir.h` (contract
   section 2). The SDK links it; IR itself remains image-format-agnostic.
+
+## M3 symbol/status additions and dependency facts
+
+* Appended exports: `qwi_crop`, `qwi_rotate`, `qwi_scale`,
+  `qwi_snapshot_diagnostics`, `qwi_encode_diagnostics` (5; 29 + 5 = 34).
+* Appended status: `QWI_E_FIDELITY = 13` (`qwi_status_name` → `"fidelity"`),
+  using the pre-existing `QWI_ERROR_FIDELITY_LOSS = 9` category, which is no
+  longer reserved. Appended buffer format: `QWI_BUFFER_JPEG = 5`.
+* New structures: `QwiSnapshotDiagnostics` and `QwiEncodeDiagnostics` (16
+  bytes each; `struct_size` set by the library). `QwiSourceFormat` and the
+  `QWI_SNAPSHOT_INFO_*` / `QWI_ENCODE_INFO_*` flags are macros/enum constants
+  compiled into the header; no existing enum was extended in place.
+* JPEG decode/encode is implemented through `Quirewise::Image`'s public
+  `quirewise/image/pixels.h` API (`qwimage_pixels_decode_ex` /
+  `qwimage_pixels_encode_ex`, formats `QWIMAGE_PIXEL_RGB24`/`GRAY8`,
+  `QWIMAGE_ENCODE_JPEG`). No new direct library dependency was added: Image
+  carries its JPEG codec transitively (the installed Linux Image shared object
+  already has `libquirewise_jpeg.so` in its `NEEDED` list). The SDK's own
+  `DT_NEEDED` list is unchanged from M2: `libquirewise_image.so`,
+  `libquirewise_image_ir.so`, `libquirewise_ir.so`, `libc.so.6`,
+  `ld-linux-x86-64.so.2`; no `libquirewise_jpeg.so` or other codec appears
+  directly in the SDK's link line.
 
 ## Error and handle ABI notes
 

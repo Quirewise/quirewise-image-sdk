@@ -143,6 +143,94 @@ int main(void)
     CHECK(expect_rgba(undone, original, sizeof(original)));
     CHECK(expect_rgba(edited, grayscale, sizeof(grayscale)));
 
+    /* M3: diagnostics, canvas transforms and explicit opaque-only JPEG export. */
+    {
+        QwiSnapshotDiagnostics info;
+        QwiEncodeDiagnostics encode_info;
+        QwiSnapshot *transformed = NULL;
+        QwiSnapshot *jpeg_snapshot = NULL;
+        QwiProject *jpeg_project = NULL;
+        QwiBuffer *jpeg = NULL;
+        size_t jpeg_size = 0u;
+        const uint8_t *jpeg_bytes;
+
+        CHECK(qwi_snapshot_diagnostics(shared, &info) == QWI_OK);
+        CHECK(info.struct_size == (uint32_t)sizeof(info));
+        CHECK(info.source_format == (uint32_t)QWI_SOURCE_RGBA8);
+        CHECK(info.flags == QWI_SNAPSHOT_INFO_OPAQUE);
+        CHECK(qwi_encode_diagnostics(QWI_OUTPUT_JPEG, &encode_info) == QWI_OK);
+        CHECK(encode_info.format == (uint32_t)QWI_OUTPUT_JPEG);
+        CHECK((encode_info.flags & QWI_ENCODE_INFO_LOSSY) != 0u);
+        CHECK((encode_info.flags & QWI_ENCODE_INFO_REQUIRES_OPAQUE) != 0u);
+
+        /* The undone project is 2x1 opaque red: rotate 90 CW -> 1x2, scale 2x -> 2x4. */
+        TRY(qwi_rotate(project, 1u));
+        TRY(qwi_scale(project, 2u, 1u));
+        TRY(qwi_snapshot(project, &transformed));
+        {
+            static const uint8_t red_2x4[2 * 4 * 4] = {
+                255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+                255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+            };
+            CHECK(expect_rgba(transformed, red_2x4, sizeof(red_2x4)));
+        }
+        TRY(qwi_encode(transformed, QWI_OUTPUT_JPEG, &jpeg));
+        jpeg_bytes = qwi_buffer_data(jpeg, &jpeg_size);
+        CHECK(jpeg_bytes != NULL && jpeg_size > 100u);
+        if (jpeg_bytes != NULL) {
+            TRY(qwi_open_bytes(context, jpeg_bytes, jpeg_size, &jpeg_project));
+            TRY(qwi_snapshot(jpeg_project, &jpeg_snapshot));
+            CHECK(qwi_snapshot_diagnostics(jpeg_snapshot, &info) == QWI_OK);
+            CHECK(info.source_format == (uint32_t)QWI_SOURCE_JPEG);
+            CHECK((info.flags & QWI_SNAPSHOT_INFO_LOSSY_SOURCE) != 0u);
+            CHECK((info.flags & QWI_SNAPSHOT_INFO_OPAQUE) != 0u);
+            {
+                QwiBuffer *rb = NULL;
+                QwiBufferInfo ri;
+                size_t rs = 0u;
+                const uint8_t *rpix;
+                size_t p;
+                int ok = 1;
+                TRY(qwi_render(jpeg_snapshot, &rb));
+                rpix = qwi_buffer_data(rb, &rs);
+                CHECK(qwi_buffer_info(rb, &ri) == QWI_OK);
+                CHECK(ri.format == (uint32_t)QWI_BUFFER_RGBA8 && ri.width == 2u &&
+                      ri.height == 4u);
+                for (p = 0u; rpix != NULL && p < 8u; p++) {
+                    if (rpix[p * 4u + 3u] != 255u || rpix[p * 4u] < 235u ||
+                        rpix[p * 4u + 1u] > 15u || rpix[p * 4u + 2u] > 15u) {
+                        ok = 0;
+                    }
+                }
+                CHECK(ok);
+                qwi_buffer_release(rb);
+            }
+            qwi_snapshot_release(jpeg_snapshot);
+            qwi_project_release(jpeg_project);
+        }
+        qwi_buffer_release(jpeg);
+        qwi_snapshot_release(transformed);
+        TRY(qwi_undo(project)); /* scale */
+        TRY(qwi_undo(project)); /* rotate */
+
+        /* A non-opaque canvas must be refused for JPEG: fidelity error, no output. */
+        {
+            uint8_t clear[4] = { 255u, 0u, 0u, 0u };
+            QwiProject *transparent = NULL;
+            QwiSnapshot *ts = NULL;
+            QwiBuffer *bad = (QwiBuffer *)(uintptr_t)1u;
+            QwiErrorInfo error;
+            TRY(qwi_from_rgba(context, 1u, 1u, clear, sizeof(clear), &transparent));
+            TRY(qwi_snapshot(transparent, &ts));
+            CHECK(qwi_encode(ts, QWI_OUTPUT_JPEG, &bad) == QWI_E_FIDELITY);
+            CHECK(bad == NULL);
+            CHECK(qwi_error_get(&error) == QWI_E_FIDELITY);
+            CHECK(error.category == QWI_ERROR_FIDELITY_LOSS);
+            CHECK(strcmp(error.detail, "encode.jpeg.alpha_not_opaque") == 0);
+            qwi_snapshot_release(ts);
+            qwi_project_release(transparent);
+        }
+    }
     qwi_snapshot_release(undone);
     qwi_snapshot_release(edited);
     qwi_snapshot_release(shared);

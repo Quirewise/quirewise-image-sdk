@@ -29,16 +29,21 @@ Commands:
   capabilities
       Print native ABI, identity, version, library SHA-256 and capabilities.
   inspect <file>
-      Open a PNG or QWIR/QWB project (detected from content), print instances
-      and canvas size, and render it once.
+      Open a PNG, JPEG or QWIR/QWB project (detected from content), print
+      instances and canvas size, and render it once.
   edit <file> [options]
-      Open a PNG or QWIR/QWB project, optionally edit it, then render/export.
+      Open a PNG, JPEG or QWIR/QWB project, optionally edit it, then export.
       Options:
         --out <file.png>       write the rendered canvas as PNG
+        --jpeg-out <file.jpg>  write the rendered canvas as JPEG (opaque only;
+                               any alpha != 255 fails with fidelityLoss)
         --ir <file>            write a self-contained project as QWIR/QWB
         --encoding text|binary IR encoding for --ir (default: text)
         --duplicate-first      duplicate the "first" instance to its right
         --gray <instance-id>   apply grayscale to that instance only
+        --crop <x,y,w,h>       crop the canvas to that integer rectangle
+        --rotate <1|2|3>       rotate the whole canvas clockwise by 90/180/270
+        --scale <num>/<den>    scale the whole canvas by the rational factor
         --undo                 undo the last edit before rendering
   demo [--out-dir <dir>]
       Run the shared-image acceptance sequence (fromRgba, duplicate,
@@ -113,7 +118,10 @@ Future<ImageProject> _openContent(QuirewiseImageRuntime runtime, Uint8List bytes
       }
     }
   }
-  if (isPng) {
+  final bool isJpeg = bytes.length >= 2 &&
+      bytes[0] == 0xFF &&
+      bytes[1] == 0xD8; // JPEG SOI; Image validates the rest
+  if (isPng || isJpeg) {
     return runtime.openBytes(bytes);
   }
   final bool isText = bytes.length >= 4 &&
@@ -174,6 +182,7 @@ Future<void> _cmdEdit(QuirewiseImageRuntime runtime, _Options options) async {
   }
   final String inputPath = options.positional[1];
   final String? outPng = options.values['out'];
+  final String? outJpeg = options.values['jpeg-out'];
   final String? outIr = options.values['ir'];
   final String encodingName = options.values['encoding'] ?? 'text';
   if (encodingName != 'text' && encodingName != 'binary') {
@@ -207,6 +216,35 @@ Future<void> _cmdEdit(QuirewiseImageRuntime runtime, _Options options) async {
       await project.apply(grayInstance, ImageOperation.grayscale);
       print('applied grayscale to $grayInstance only');
     }
+    final String? cropSpec = options.values['crop'];
+    if (cropSpec != null) {
+      final List<int> parts = cropSpec.split(',').map(int.tryParse).map((int? v) => v ?? -1).toList();
+      if (parts.length != 4) {
+        throw const FormatException('--crop expects x,y,width,height');
+      }
+      await project.crop(x: parts[0], y: parts[1], width: parts[2], height: parts[3]);
+      print('cropped canvas to (${parts[0]},${parts[1]}) ${parts[2]}x${parts[3]}');
+    }
+    final String? rotateSpec = options.values['rotate'];
+    if (rotateSpec != null) {
+      final int? quarters = int.tryParse(rotateSpec);
+      if (quarters == null) {
+        throw const FormatException('--rotate expects an integer quarter-turn count');
+      }
+      await project.rotate(quarterTurns: quarters);
+      print('rotated canvas clockwise by ${quarters * 90} degrees');
+    }
+    final String? scaleSpec = options.values['scale'];
+    if (scaleSpec != null) {
+      final List<String> parts = scaleSpec.split('/');
+      final int? numerator = parts.isNotEmpty ? int.tryParse(parts[0]) : null;
+      final int? denominator = parts.length == 2 ? int.tryParse(parts[1]) : null;
+      if (numerator == null || denominator == null) {
+        throw const FormatException('--scale expects num/den');
+      }
+      await project.scale(numerator: numerator, denominator: denominator);
+      print('scaled canvas by $numerator/$denominator');
+    }
     if (options.flags.contains('undo')) {
       await project.undo();
       print('undid the last edit');
@@ -217,6 +255,9 @@ Future<void> _cmdEdit(QuirewiseImageRuntime runtime, _Options options) async {
       await _printProject(result, 'result');
       if (outPng != null) {
         await _writeOutput(outPng, await result.encode(ImageOutput.png));
+      }
+      if (outJpeg != null) {
+        await _writeOutput(outJpeg, await result.encode(ImageOutput.jpeg));
       }
       if (outIr != null) {
         await _writeOutput(outIr, await result.saveIr(encoding));
@@ -329,7 +370,7 @@ Future<int> _run(List<String> arguments) async {
   // --lib may appear anywhere; parse it first so help/usage still works.
   final _Options options = _Options.parse(
     arguments,
-    <String>{'lib', 'out', 'ir', 'encoding', 'gray', 'out-dir'},
+    <String>{'lib', 'out', 'ir', 'encoding', 'gray', 'out-dir', 'jpeg-out', 'crop', 'rotate', 'scale'},
   );
   if (options.positional.isEmpty || options.positional.first == 'help') {
     stdout.write(_usage);

@@ -1,4 +1,5 @@
-/// Dart FFI binding and value API for the Quirewise Image SDK (native ABI 1).
+/// Dart FFI binding and value API for the Quirewise Image SDK (native ABI 1,
+/// package 0.2.0 / M3 slice).
 ///
 /// Load a native library from an explicit path with
 /// [QuirewiseImageRuntime.load] (for example
@@ -20,8 +21,23 @@
 ///
 /// M2 scope: straight RGBA8 in memory, static 8-bit PNG open, QWIR text/QWB
 /// binary project open/save, immutable snapshots, duplicate, grayscale, undo,
-/// render and lossless PNG encode.  No JPEG, animation, scaling, cropping,
-/// colour management or async cancellation in ABI 1.
+/// render and lossless PNG encode.
+///
+/// M3 additions (ABI major still 1):
+///  * JPEG import via [QuirewiseImage.openBytes] (opaque RGB/grey expanded to
+///    straight RGBA8, A=255; EXIF orientation never applied; metadata
+///    discarded) and opaque-only JPEG export via [ImageSnapshot.encode] with
+///    [ImageOutput.jpeg] (non-opaque pixels fail with
+///    [ImageFailure.fidelityLoss]; never dropped/flattened/premultiplied);
+///  * whole-canvas transforms [ImageProject.crop], [ImageProject.rotate]
+///    (right-angle clockwise) and [ImageProject.scale] (rational,
+///    nearest-neighbour), all atomic and undoable;
+///  * loss/metadata/orientation/opacity diagnostics:
+///    [ImageSnapshot.diagnostics] returns [SnapshotDiagnostics];
+///    [QuirewiseImageRuntime.encodeDiagnostics] returns [EncodeDiagnostics].
+///
+/// Still outside ABI 1: animation, colour management, blending/interpolation
+/// filters, redo, cancellation, custom allocators and worker-isolate offload.
 library;
 
 export 'src/contract_check.dart' show verifySharedImage;
@@ -35,13 +51,16 @@ export 'src/errors.dart'
 export 'src/limits.dart' show QuirewiseImageLimits;
 export 'src/runtime.dart'
     show
+        EncodeDiagnostics,
         ImageInstance,
         ImageOperation,
         ImageOutput,
         ImageProject,
         ImageSnapshot,
+        ImageSource,
         Instance,
         IrEncoding,
         QuirewiseImage,
         QuirewiseImageRuntime,
-        Raster;
+        Raster,
+        SnapshotDiagnostics;

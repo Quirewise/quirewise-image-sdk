@@ -8,12 +8,13 @@
  *            every binding with qwi_abi_version(), qwi_abi_library_id() and
  *            qwi_abi_check() before resolving any other structure-taking
  *            entry point.  There is no fallback to another library or ABI.
- * Dependency boundary: this product links Image, Pixel and IR only.  PNG is
- *            reached through Image's pixels API; no PDF, PDF SDK or CLI code
- *            is linked or called.
+ * Dependency boundary: this product links Image, Pixel and IR only.  PNG and
+ *            JPEG coding is reached through Image's public pixels API (Image
+ *            reaches the JPEG codec through its own dependencies); no PDF,
+ *            PDF SDK or CLI code is linked or called.
  *
  * ---------------------------------------------------------------------------
- * Model (M2 scope)
+ * Model (M2 core; M3 additions are summarised below and declared at the end)
  * ---------------------------------------------------------------------------
  *
  * A project is an immutable canvas plus a set of placement instances.  Every
@@ -82,9 +83,37 @@
  * (grey+alpha) and 6 (RGBA) at bit depth 8 are accepted and expanded to
  * straight RGBA8 (alpha preserved exactly; opaque channels get A=255).  Any
  * other bit depth (including 16-bit), any APNG/acTL or multi-frame PNG, and
- * any non-PNG input is rejected with QWI_E_UNSUPPORTED and never silently
- * treated as its first frame or reduced to 8 bits.  JPEG, animation, colour
- * management, scaling and cropping are not implemented in ABI 1.
+ * any non-PNG/non-JPEG input is rejected with QWI_E_UNSUPPORTED and never
+ * silently treated as its first frame or reduced to 8 bits.
+ *
+ * M3 additions (same ABI major 1; symbols/statuses appended, no existing
+ * signature, layout or numeric value changes):
+ *   - qwi_open_bytes also accepts JPEG images (opaque RGB8 or grey8 output of
+ *     Image's decoder, expanded to straight RGBA8 with A = 255).  EXIF
+ *     orientation is never applied (pixels are returned in the JPEG's stored
+ *     top-down orientation) and EXIF/ICC/XMP/COM metadata is discarded; the
+ *     snapshot diagnostics report lossy provenance, the raw orientation tag
+ *     and metadata discard.  Malformed/truncated JPEGs fail with
+ *     QWI_E_CORRUPT and publish no project.
+ *   - qwi_encode(QWI_OUTPUT_JPEG) writes a lossy JPEG through Image's public
+ *     pixels API (JPEG-capable Image build required; RGB24 input; Image's
+ *     built-in JPEG quality and 4:2:0 subsampling, no quality control in this
+ *     ABI).  JPEG has no alpha: the snapshot's rendered canvas must be fully
+ *     opaque (every pixel A == 255).  If any alpha differs from 255 the call
+ *     fails with QWI_E_FIDELITY (category QWI_ERROR_FIDELITY_LOSS, detail
+ *     encode.jpeg.alpha_not_opaque) and writes nothing; alpha is never
+ *     dropped, flattened onto a background or premultiplied.  The output
+ *     carries no EXIF/ICC/XMP/COM metadata and no EXIF orientation; it is
+ *     coded in the canvas's existing top-down orientation.
+ *   - qwi_crop, qwi_rotate and qwi_scale are atomic canvas transforms over the
+ *     whole project (all instances and resources), each publishing a new
+ *     immutable state and an undo entry.  Their exact edge, sampling and
+ *     overflow rules are documented at each prototype.
+ *   - qwi_snapshot_diagnostics and qwi_encode_diagnostics expose source
+ *     provenance/orientation/opacity and output lossy/opaque/metadata facts.
+ * Animation, colour management, blending, interpolation filters, tone
+ * mapping and progressive cancellation remain outside ABI 1.  Rendering stays
+ * a byte copy; only qwi_scale resamples, with nearest-neighbour sampling.
  *
  * ---------------------------------------------------------------------------
  * Handles, ownership and lifetimes
@@ -192,8 +221,13 @@
  *   ir.rgba.length, ir.placement.property, ir.placement.reference,
  *   ir.placement.out_of_bounds, ir.order.duplicate, ir.symbol.duplicate,
  *   ir.symbol.too_long, ir.encode,
- *   encode.unsupported, encode.jpeg.unsupported, encode.png,
+ *   crop.region, crop.out_of_bounds, rotate.quarters, scale.ratio,
+ *   jpeg.header, jpeg.decode, jpeg.limit, jpeg.unsupported,
+ *   encode.unsupported, encode.png, encode.jpeg.alpha_not_opaque,
  *   memory.allocation, internal.state, internal.invariant
+ * (png.signature is kept from M2: it also names input that is neither PNG
+ * nor JPEG.  encode.jpeg.unsupported is no longer produced in 0.2.0 because
+ * JPEG encode is implemented with the opaque-only rule above.)
  * The list is documentation of current tokens; tests and bindings should
  * branch on QwiStatus / QwiErrorCategory and use `detail` for diagnostics.
  */
@@ -244,9 +278,9 @@ typedef struct QwiBuffer QwiBuffer;
 #define QWI_ABI_VERSION 1u
 
 #define QWI_VERSION_MAJOR 0
-#define QWI_VERSION_MINOR 1
+#define QWI_VERSION_MINOR 2
 #define QWI_VERSION_PATCH 0
-#define QWI_VERSION_STRING "0.1.0"
+#define QWI_VERSION_STRING "0.2.0"
 
 /* Stable identity of this native library (not a path, not a package name). */
 #define QWI_LIBRARY_ID "quirewise_image_sdk"
@@ -284,7 +318,9 @@ typedef enum QwiStatus {
     QWI_E_INTERNAL = 9,         /* unexpected internal state / invariant failure */
     QWI_E_STATE = 10,           /* operation not valid in the current state (undo.empty) */
     QWI_E_NOT_FOUND = 11,       /* unknown instance id */
-    QWI_E_OUT_OF_RANGE = 12     /* numeric argument outside its valid domain */
+    QWI_E_OUT_OF_RANGE = 12,    /* numeric argument outside its valid domain */
+    QWI_E_FIDELITY = 13         /* a lossy/limiting target cannot preserve the data
+                                 * (JPEG export of non-opaque pixels); nothing written */
 } QwiStatus;
 
 /* Coarse stable failure family.  Values 1..11 match the Dart binding's
@@ -299,7 +335,8 @@ typedef enum QwiErrorCategory {
     QWI_ERROR_CANCELLED = 6,     /* reserved in ABI 1: no asynchronous cancel */
     QWI_ERROR_CLOSED = 7,
     QWI_ERROR_MISSING_DIALECT = 8,
-    QWI_ERROR_FIDELITY_LOSS = 9, /* reserved in ABI 1: no lossy operation */
+    QWI_ERROR_FIDELITY_LOSS = 9, /* opaque-only target refused a lossy rewrite:
+                                  * JPEG export of non-opaque pixels (QWI_E_FIDELITY) */
     QWI_ERROR_IO = 10,           /* reserved: this in-memory API performs no file I/O */
     QWI_ERROR_INTERNAL = 11,
     QWI_ERROR_INVALID_ARGUMENT = 12,
@@ -316,7 +353,7 @@ QWI_API unsigned int qwi_abi_version(void);
  * library.  Never NULL, never freed. */
 QWI_API const char *qwi_abi_library_id(void);
 
-/* Release version of the linked library ("0.1.0"), never NULL, never freed. */
+/* Release version of the linked library ("0.2.0"), never NULL, never freed. */
 QWI_API const char *qwi_version_string(void);
 
 /* Size and alignment of every public value structure that crosses the ABI.
@@ -704,6 +741,119 @@ QWI_API QwiStatus qwi_apply(QwiProject *project, const char *instance_id,
 QWI_API QwiStatus qwi_undo(QwiProject *project);
 
 /* ------------------------------------------------------------------------- */
+/* Canvas transforms (M3; all-or-nothing, recorded for undo)                  */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * Crop the canvas to the rectangle [x, x+width) x [y, y+height) in current
+ * canvas pixel coordinates (origin top-left, x right, y down).  The new
+ * canvas has size width x height; its origin is the old (x, y).
+ *
+ * Every instance is clipped to the crop rectangle:
+ *   - a placement wholly inside keeps its id, order, resource object (same
+ *     binding) and moves to (px - x, py - y);
+ *   - a placement wholly outside the rectangle is dropped (possibly leaving
+ *     an empty transparent canvas with zero instances);
+ *   - a placement that straddles a crop edge keeps its id and order, moves to
+ *     (ix0 - x, iy0 - y), and is rebound to a NEW resource holding exactly the
+ *     intersected sub-rectangle [ix0, ix1) x [iy0, iy1) of its old resource.
+ *     Placements that shared one old resource and intersect the rectangle in
+ *     the same sub-rectangle share ONE new resource object (same derived id);
+ *     different sub-rectangles get separate new resources.  Derived resource
+ *     ids are "<old-id>-crop-<left>-<top>-<width>-<height>" (truncated to fit
+ *     255 bytes, then made unique against all ids of the new state).
+ * Uncovered canvas pixels in the rectangle remain transparent black.
+ *
+ * Placement x/y are int64 and width/height are uint32; coordinates are pixel
+ * indices (edges at integer boundaries, no anti-aliasing or filtering).
+ *
+ *   - x < 0, y < 0, width == 0 or height == 0 -> QWI_E_OUT_OF_RANGE
+ *     (crop.region);
+ *   - x + width > canvas.width or y + height > canvas.height (also any
+ *     coordinate that cannot fit the canvas) -> QWI_E_OUT_OF_RANGE
+ *     (crop.out_of_bounds); never clamped;
+ *   - allocation failure -> QWI_E_NOMEM;
+ *   - released project -> QWI_E_CLOSED.
+ * On success a new immutable state is published and the previous state is
+ * recorded for qwi_undo.  On failure the project, its undo history and every
+ * existing snapshot are unchanged and nothing is published.
+ */
+QWI_API QwiStatus qwi_crop(QwiProject *project, int64_t x, int64_t y, uint32_t width,
+                           uint32_t height);
+
+/*
+ * Rotate the whole canvas clockwise by quick_quarters * 90 degrees.
+ *
+ * quick_quarters must be 1 (90 CW), 2 (180) or 3 (270 CW); any other value
+ * (including 0) -> QWI_E_OUT_OF_RANGE (rotate.quarters), project unchanged.
+ *
+ * Canvas: W' = H, H' = W for 1 and 3 quarter-turns; unchanged for 2.
+ * Every distinct resource object is replaced, in the new state, by one new
+ * resource with the same resource id holding its rotated pixels; placements
+ * that shared a resource keep sharing the one rotated resource and distinct
+ * resources stay distinct.  Instances keep id, order and binding; their new
+ * origins for old resource size w x h and old origin (px, py) are:
+ *   1 (90 CW):   (H - py - h, px)
+ *   2 (180):     (W - px - w, H - py - h)
+ *   3 (270 CW):  (py, W - px - w)
+ * Pixel mapping for old local (lx, ly) in [0,w) x [0,h):
+ *   1: new local (h - 1 - ly, lx)      new size h x w
+ *   2: new local (w - 1 - lx, h - 1 - ly)  new size w x h
+ *   3: new local (ly, w - 1 - lx)      new size h x w
+ * (so 1 and 3 swap the dimensions).  All four corners and every pixel byte
+ * (R,G,B,A) move exactly; no interpolation, no alpha change.  The invariant
+ * that every placement lies inside the canvas is preserved; the rotated
+ * canvas covers exactly the rotated old coverage (uncovered stays 0,0,0,0).
+ *
+ * Dimensions and pixel count do not increase, so context limits are checked
+ * defensively and succeed.  Allocation failure -> QWI_E_NOMEM.  Released
+ * project -> QWI_E_CLOSED.  On success the previous state is undoable; on
+ * failure project, history and snapshots are unchanged.
+ */
+QWI_API QwiStatus qwi_rotate(QwiProject *project, uint32_t quarter_turns);
+
+/*
+ * Scale the whole canvas and every resource by the exact rational factor
+ * numerator / denominator (positive 32-bit integers; the fraction need not
+ * be reduced).  Nearest-neighbour sampling, deterministic integer arithmetic,
+ * no gamma/colour handling and no alpha premultiplication.
+ *
+ * Dimension rule (round half up, at least 1):
+ *     scaled(v) = max(1, (v * numerator + denominator / 2) / denominator)
+ * with the division exact (integer truncation) on 64-bit intermediates.
+ * New canvas is W' = scaled(W), H' = scaled(H).  A new resource has
+ * w' = scaled(w), h' = scaled(h).  If W' or H' exceeds max_dimension ->
+ * QWI_E_LIMIT (limit.dimension); if W' * H' exceeds max_pixels ->
+ * QWI_E_LIMIT (limit.pixels); nothing is allocated or published on rejection.
+ *
+ * Pixel sampling rule: destination pixel d on an axis of length v' samples
+ *     s(d) = min(v - 1, floor(((2*d + 1) * denominator) / (2 * numerator)))
+ * i.e. the source pixel containing the destination pixel's centre.  This is
+ * exact nearest-neighbour replication for integer upscales (2x -> each source
+ * pixel becomes a 2x2 block), centre sampling for downscales (1/2 of 16 ->
+ * source indices 2, 6, 10, 14; 1/4 -> 2, 6, 10, 14 on 16 -> 4 pixels;
+ * 1/4 of 4 -> 2), and a deterministic rational mapping otherwise.
+ *
+ * Placement rule: for old origin (px, py) and scaled resource w' x h',
+ *     nx = floor((px * numerator + denominator / 2) / denominator)
+ *     ny = floor((py * numerator + denominator / 2) / denominator)
+ * then clamp right/bottom only: if nx + w' > W' then nx = W' - w'; if
+ * ny + h' > H' then ny = H' - h'.  w' <= W' and h' <= H' always hold, so the
+ * result is in-bounds and non-negative.  Instances keep id, order and their
+ * resource binding; resources sharing an old object share the one new scaled
+ * object and keep their resource id; distinct resources stay distinct.
+ *
+ *   - numerator == 0 or denominator == 0 -> QWI_E_OUT_OF_RANGE (scale.ratio);
+ *   - derived dimensions above a context limit -> QWI_E_LIMIT as above;
+ *   - allocation failure -> QWI_E_NOMEM (project unchanged);
+ *   - released project -> QWI_E_CLOSED.
+ * On success the previous state is undoable; on failure project, history and
+ * all snapshots are unchanged.  Scale factor is applied to the canvas as a
+ * whole; crop and rotate compose with it in call order.
+ */
+QWI_API QwiStatus qwi_scale(QwiProject *project, uint32_t numerator, uint32_t denominator);
+
+/* ------------------------------------------------------------------------- */
 /* Outputs                                                                   */
 /* ------------------------------------------------------------------------- */
 
@@ -712,7 +862,8 @@ typedef enum QwiBufferFormat {
     QWI_BUFFER_RGBA8 = 1,    /* qwi_render: top-down tight straight RGBA8 */
     QWI_BUFFER_PNG = 2,      /* qwi_encode: static 8-bit RGBA PNG */
     QWI_BUFFER_IR_TEXT = 3,  /* qwi_save_ir(QWI_IR_TEXT): UTF-8 QWIR text */
-    QWI_BUFFER_IR_BINARY = 4 /* qwi_save_ir(QWI_IR_BINARY): QWB bytes */
+    QWI_BUFFER_IR_BINARY = 4, /* qwi_save_ir(QWI_IR_BINARY): QWB bytes */
+    QWI_BUFFER_JPEG = 5      /* qwi_encode(QWI_OUTPUT_JPEG): lossy JPEG bytes */
 } QwiBufferFormat;
 
 /* Filled by qwi_buffer_info().  The caller allocates it; the library writes
@@ -737,8 +888,8 @@ QWI_API QwiStatus qwi_render(const QwiSnapshot *snapshot, QwiBuffer **out_buffer
 
 /* Targets accepted by qwi_encode(). */
 typedef enum QwiOutputFormat {
-    QWI_OUTPUT_PNG = 1,  /* static 8-bit RGBA PNG, lossless */
-    QWI_OUTPUT_JPEG = 2  /* recognised but NOT supported in ABI 1 */
+    QWI_OUTPUT_PNG = 1,  /* static 8-bit RGBA PNG, lossless, alpha preserved */
+    QWI_OUTPUT_JPEG = 2  /* lossy JPEG, opaque canvases only (alpha == 255) */
 } QwiOutputFormat;
 
 /*
@@ -749,14 +900,112 @@ typedef enum QwiOutputFormat {
  *   encoded bytes are lossless for the rendered RGBA8 pixels: decoding the
  *   PNG yields the same width, height and rgba bytes.
  *
- *   QWI_OUTPUT_JPEG: returns QWI_E_UNSUPPORTED (encode.jpeg.unsupported) and
- *   never silently drops alpha or substitutes another format.
+ *   QWI_OUTPUT_JPEG: lossy JPEG encoded through Image's pixels API from the
+ *   rendered RGB bytes.  The rendered canvas must be fully opaque: every
+ *   pixel alpha must be 255.  If any pixel has alpha != 255 the call returns
+ *   QWI_E_FIDELITY with category QWI_ERROR_FIDELITY_LOSS and detail
+ *   encode.jpeg.alpha_not_opaque, writes no output and never drops alpha,
+ *   composites onto a background, premultiplies or substitutes PNG.  On
+ *   success the buffer format is QWI_BUFFER_JPEG, width/height are the canvas
+ *   size, and the bytes are a JPEG (SOI..EOI) at Image's built-in JPEG
+ *   quality/subsampling (no quality control is exposed by the Image ABI).
+ *   Decoding it back is lossy (for example a solid opaque-red 16x16 canvas
+ *   round-trips within a few units per channel; saturated multi-colour
+ *   content can differ substantially).  The JPEG carries no EXIF/ICC/XMP/COM
+ *   metadata and no orientation; APP0 JFIF is the codec's own header.
  *
  * Unknown target -> QWI_E_INVALID_ARGUMENT.  Exceeding max_encoded_bytes or
- * the encoder's limits -> QWI_E_LIMIT.  *out_buffer is NULL on failure.
+ * the encoder's limits -> QWI_E_LIMIT.  Opaque JPEG input requires a
+ * JPEG-capable Image build; if its encoder reports unsupported ->
+ * QWI_E_UNSUPPORTED (encode.unsupported).  *out_buffer is NULL on failure.
  */
 QWI_API QwiStatus qwi_encode(const QwiSnapshot *snapshot, QwiOutputFormat target,
                              QwiBuffer **out_buffer);
+
+/* ------------------------------------------------------------------------- */
+/* Diagnostics (M3): provenance, loss, metadata and orientation facts         */
+/* ------------------------------------------------------------------------- */
+
+/* Where a state's pixels came from (per open / creation; not serialised into
+ * QWIR/QWB, so reopening a saved project starts with QWI_SOURCE_IR_*). */
+typedef enum QwiSourceFormat {
+    QWI_SOURCE_RGBA8 = 1,    /* qwi_from_rgba */
+    QWI_SOURCE_PNG = 2,      /* qwi_open_bytes on PNG */
+    QWI_SOURCE_JPEG = 3,     /* qwi_open_bytes on JPEG */
+    QWI_SOURCE_IR_TEXT = 4,  /* qwi_open_ir(QWI_IR_TEXT) */
+    QWI_SOURCE_IR_BINARY = 5 /* qwi_open_ir(QWI_IR_BINARY) */
+} QwiSourceFormat;
+
+/* QwiSnapshotDiagnostics.flags bits. */
+#define QWI_SNAPSHOT_INFO_LOSSY_SOURCE (1u << 0) /* pixels came from a lossy decode (JPEG) */
+#define QWI_SNAPSHOT_INFO_EXIF_ORIENTATION (1u << 1) /* EXIF orientation tag is present with a
+                                                      * value in 2..8; it is NOT applied */
+#define QWI_SNAPSHOT_INFO_METADATA_DISCARDED (1u << 2) /* input carried JPEG APP1..APP15 or
+                                                        * COM metadata that is not represented
+                                                        * by the project (EXIF, XMP, ICC, ...) */
+#define QWI_SNAPSHOT_INFO_OPAQUE (1u << 3) /* every pixel of the current rendered canvas has
+                                            * alpha == 255 (so JPEG export is allowed) */
+
+/* Filled by qwi_snapshot_diagnostics().  All fields are set by the library;
+ * struct_size is set to sizeof(QwiSnapshotDiagnostics).  exif_orientation is
+ * the raw EXIF Orientation tag value 0..8 (0 when absent/unreadable); values
+ * 2..8 set QWI_SNAPSHOT_INFO_EXIF_ORIENTATION and are never applied to the
+ * pixels.  source_format is one of QwiSourceFormat; it describes how the
+ * state was opened/created and is preserved across edits, undo, crop, rotate
+ * and scale of that project (IR reopen has QWI_SOURCE_IR_*).  flags combine
+ * QWI_SNAPSHOT_INFO_* and are computed for this snapshot state (OPAQUE
+ * reflects the current canvas coverage and alpha, not the source). */
+typedef struct QwiSnapshotDiagnostics {
+    uint32_t struct_size;       /* set by the library to sizeof(QwiSnapshotDiagnostics) */
+    uint32_t flags;             /* QWI_SNAPSHOT_INFO_* bitmask */
+    uint32_t source_format;     /* QwiSourceFormat */
+    uint32_t exif_orientation;  /* raw EXIF Orientation (0 absent, 1..8 tag value); never applied */
+} QwiSnapshotDiagnostics;
+
+/*
+ * Report the snapshot's provenance, loss, metadata and orientation facts and
+ * whether its current rendered canvas is fully opaque.  OPAQUE is false for
+ * any canvas pixel with alpha != 255, including uncovered transparent canvas
+ * pixels.  Snapshot state is immutable, so repeated calls return the same
+ * values.  *out_info is zeroed on failure.  NULL snapshot or out_info ->
+ * QWI_E_INVALID_ARGUMENT (argument.null); released snapshot -> QWI_E_CLOSED;
+ * OOM while checking opacity -> QWI_E_NOMEM.  Never modifies the snapshot.
+ */
+QWI_API QwiStatus qwi_snapshot_diagnostics(const QwiSnapshot *snapshot,
+                                            QwiSnapshotDiagnostics *out_info);
+
+/* QwiEncodeDiagnostics.flags bits. */
+#define QWI_ENCODE_INFO_LOSSY (1u << 0) /* target is lossy (JPEG); PNG is lossless */
+#define QWI_ENCODE_INFO_REQUIRES_OPAQUE (1u << 1) /* every rendered alpha must be 255 or the
+                                                    * encode fails with QWI_E_FIDELITY */
+#define QWI_ENCODE_INFO_METADATA_FREE (1u << 2) /* output carries no EXIF/ICC/XMP/COM metadata;
+                                                  * PNG: only IHDR/IDAT/IEND chunks; JPEG:
+                                                  * codec's JFIF APP0 plus frame/coding segments */
+#define QWI_ENCODE_INFO_ORIENTATION_IGNORED (1u << 3) /* EXIF orientation is neither applied to
+                                                        * pixels nor written to the output */
+
+/* Filled by qwi_encode_diagnostics().  Describes what qwi_encode(target) does
+ * to the rendered canvas, independent of any snapshot: format echoes the
+ * target, flags combine QWI_ENCODE_INFO_*.  For ABI 1:
+ *   QWI_OUTPUT_PNG:  METADATA_FREE | ORIENTATION_IGNORED
+ *   QWI_OUTPUT_JPEG: LOSSY | REQUIRES_OPAQUE | METADATA_FREE | ORIENTATION_IGNORED
+ * Unknown target -> QWI_E_INVALID_ARGUMENT (argument.enum). */
+typedef struct QwiEncodeDiagnostics {
+    uint32_t struct_size; /* set by the library to sizeof(QwiEncodeDiagnostics) */
+    uint32_t format;      /* QwiOutputFormat echoed */
+    uint32_t flags;       /* QWI_ENCODE_INFO_* bitmask */
+    uint32_t reserved;    /* 0 */
+} QwiEncodeDiagnostics;
+
+/*
+ * Report target loss, opacity precondition, metadata and orientation policy
+ * for qwi_encode().  Stateless (no context/snapshot needed).  *out_info must
+ * be non-NULL (QWI_E_INVALID_ARGUMENT argument.null otherwise); it is zeroed
+ * before validation and filled only on success.  Unknown target ->
+ * QWI_E_INVALID_ARGUMENT (argument.enum).  Never modifies any handle.
+ */
+QWI_API QwiStatus qwi_encode_diagnostics(QwiOutputFormat target,
+                                          QwiEncodeDiagnostics *out_info);
 
 /*
  * Serialise the snapshot as a self-contained project document.

@@ -11,7 +11,7 @@ const int qwiAbiVersion = 1;
 const String qwiLibraryId = 'quirewise_image_sdk';
 
 /// Version of the Dart package; the native release version is read at load.
-const String qwiPackageVersion = '0.1.0';
+const String qwiPackageVersion = '0.2.0';
 
 /// Public structure sizes on a 64-bit target (LP64 / LLP64).  The binding
 /// refuses to load on any platform where its Dart FFI sizes differ, and passes
@@ -32,6 +32,7 @@ const int qwiEInternal = 9;
 const int qwiEState = 10;
 const int qwiENotFound = 11;
 const int qwiEOutOfRange = 12;
+const int qwiEFidelity = 13;
 
 // Native error categories (QwiErrorCategory).  Values 1..11 match the
 // ImageFailure names in order; 12..15 are the C-specific additions.
@@ -62,6 +63,26 @@ const int qwiBufferRgba8 = 1;
 const int qwiBufferPng = 2;
 const int qwiBufferIrText = 3;
 const int qwiBufferIrBinary = 4;
+const int qwiBufferJpeg = 5;
+
+// QwiSourceFormat (M3): where a project state's pixels came from.
+const int qwiSourceRgba8 = 1;
+const int qwiSourcePng = 2;
+const int qwiSourceJpeg = 3;
+const int qwiSourceIrText = 4;
+const int qwiSourceIrBinary = 5;
+
+// QwiSnapshotDiagnostics.flags (M3).
+const int qwiSnapshotInfoLossySource = 1 << 0;
+const int qwiSnapshotInfoExifOrientation = 1 << 1;
+const int qwiSnapshotInfoMetadataDiscarded = 1 << 2;
+const int qwiSnapshotInfoOpaque = 1 << 3;
+
+// QwiEncodeDiagnostics.flags (M3).
+const int qwiEncodeInfoLossy = 1 << 0;
+const int qwiEncodeInfoRequiresOpaque = 1 << 1;
+const int qwiEncodeInfoMetadataFree = 1 << 2;
+const int qwiEncodeInfoOrientationIgnored = 1 << 3;
 
 /// Documented native limit defaults (selected when a limits field is zero).
 const int qwiDefaultMaxDimension = 8192;

@@ -1,6 +1,6 @@
 name: quirewise_image_examples
 description: Pure Dart CLI editor and runnable lessons for the Quirewise Image SDK.
-version: 0.1.0
+version: 0.2.0
 publish_to: none
 
 environment:

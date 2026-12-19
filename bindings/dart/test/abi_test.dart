@@ -28,11 +28,12 @@ void main() {
         for (final String id in runtime.capabilities) {
           expect(id, matches(RegExp(r'^[a-z0-9]+(\.[a-z0-9]+)+$')));
         }
-        // The negative space that M2 does not implement is not published.
+        // Features outside ABI 1 are not published.
         for (final String id in runtime.capabilities) {
-          expect(id, isNot(contains('jpeg')));
-          expect(id, isNot(contains('crop')));
           expect(id, isNot(contains('animate')));
+          expect(id, isNot(contains('resize')));
+          expect(id, isNot(contains('blend')));
+          expect(id, isNot(contains('jpeg2000')));
         }
       } finally {
         await runtime.close();

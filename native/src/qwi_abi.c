@@ -52,6 +52,26 @@ static const QwiCapability qwi_capability_table[] = {
       "Save a self-contained QWIR text project preserving instances, sharing and pixels" },
     { "save.ir.binary",
       "Save a self-contained QWB binary project preserving instances, sharing and pixels" },
+    { "open.jpeg",
+      "Decode one JPEG (opaque RGB or grey output expanded to straight RGBA8, A=255); EXIF "
+      "orientation is not applied and metadata is discarded" },
+    { "encode.jpeg",
+      "Encode a fully opaque rendered canvas as a lossy JPEG through Image's default JPEG "
+      "encoder; any alpha != 255 is rejected with fidelity_loss (no alpha drop or flattening)" },
+    { "edit.crop",
+      "Crop the canvas to an integer pixel rectangle; placements are kept, clipped to a new "
+      "sub-rectangle resource, or dropped; shared sub-rectangles stay shared" },
+    { "edit.rotate",
+      "Rotate canvas, resources and placement geometry clockwise by 90, 180 or 270 degrees" },
+    { "edit.scale",
+      "Scale canvas, resources and placement geometry by a positive rational factor with "
+      "nearest-neighbour centre sampling and deterministic integer rounding" },
+    { "diagnostics.source",
+      "Report snapshot provenance: lossy JPEG source, raw EXIF orientation (never applied), "
+      "metadata discarded, and whether the current canvas is fully opaque" },
+    { "diagnostics.encode",
+      "Report encode-target facts: lossy, requires opaque pixels, metadata-free output and "
+      "EXIF orientation ignored" },
     { NULL, NULL }
 };
 
@@ -89,6 +109,8 @@ const char *qwi_status_name(QwiStatus status)
         return "not_found";
     case QWI_E_OUT_OF_RANGE:
         return "out_of_range";
+    case QWI_E_FIDELITY:
+        return "fidelity";
     default:
         return "unknown";
     }

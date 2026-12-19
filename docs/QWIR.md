@@ -180,3 +180,25 @@ writer emits it for every object.)
   parsing before allocating payload copies.
 * Text identifiers/names are limited by the IR prototype (255 bytes for
   symbols/modules; the SDK id arrays are `QWI_ID_MAX = 256` including NUL).
+
+## M3 transforms, provenance and diagnostics (no wire-format change)
+
+The M3 slice (product 0.2.0) does **not** change QWIR text, QWB binary, the
+`org.quirewise.image` v1 types or this dialect. `qwi_crop`, `qwi_rotate` and
+`qwi_scale` produce ordinary new project states (instances bound to resources
+with the rules in [CAPABILITIES.md](CAPABILITIES.md)/[API.md](API.md)); their
+derived resource ids (e.g. `<old>-crop-<left>-<top>-<w>-<h>`) are ordinary
+dialect identifiers and follow the same symbol rules. Saving after any
+transform writes one `Canvas`, one `Rgba8Image` per distinct resource object,
+one `Placement` per instance, preserving ids, sharing, distinct bindings,
+orders, coordinates and pixels; reopening and deterministically re-saving is
+byte-identical. Cropping to zero placements (or to a region with no covered
+pixels) is a valid self-contained project with an empty placement list and
+round-trips through both encodings.
+
+Provenance and loss/metadata/orientation/opacity facts are runtime
+diagnostics, **not** serialised IR properties: an opened project always
+reports `source_format = QWI_SOURCE_IR_TEXT` or `QWI_SOURCE_IR_BINARY`, with
+no lossy-source flag, no EXIF orientation and no metadata-discarded flag.
+Opened pixels (and all transforms) remain straight RGBA8; `qwi_snapshot_diagnostics`
+computes current-canvas opacity from the rendered alpha coverage.

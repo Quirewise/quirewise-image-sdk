@@ -103,6 +103,14 @@ typedef struct QwiPlacement {
     int64_t order;
 } QwiPlacement;
 
+/* Provenance recorded when a state is opened/created (M3).  It travels with
+ * the state through edits/undo/transforms and is never serialised into IR. */
+typedef struct QwiSourceInfo {
+    uint32_t format;           /* QwiSourceFormat */
+    uint32_t exif_orientation; /* raw EXIF Orientation tag 0..8 (0 = absent) */
+    uint32_t metadata_discarded; /* nonzero when JPEG APP1..APP15/COM metadata was dropped */
+} QwiSourceInfo;
+
 /* A state is immutable once published.  Placements are stored in ascending
  * `order`, which is also the guaranteed unique paint order. */
 typedef struct QwiState {
@@ -112,6 +120,7 @@ typedef struct QwiState {
     uint32_t height;
     uint32_t placement_count;
     QwiPlacement *placements;
+    QwiSourceInfo source;
 } QwiState;
 
 typedef struct QwiProjectObj {
@@ -185,9 +194,15 @@ QwiBuffer *qwi__buffer_new(QwiContext *context, uint8_t *data, size_t size, uint
 
 /* Create the standard one-instance state ("canvas" / "first" / "source", at
  * 0,0 order 0) taking ownership of the RGBA bytes.  Used by from_rgba and
- * open_bytes. */
+ * open_bytes.  `source` records provenance; NULL means QWI_SOURCE_RGBA8 with
+ * no orientation/metadata. */
 QwiStatus qwi__project_from_rgba_owned(QwiContext *context, uint32_t width, uint32_t height,
-                                       uint8_t *rgba_taken, QwiProject **out_project);
+                                       uint8_t *rgba_taken, const QwiSourceInfo *source,
+                                       QwiProject **out_project);
+
+/* Record provenance on a fresh state (used by qwi_open_ir). */
+void qwi__state_set_source(QwiState *state, uint32_t format, uint32_t exif_orientation,
+                           uint32_t metadata_discarded);
 
 /* Reset `project`'s undo history (used by open_ir). */
 void qwi__project_clear_undo(QwiProjectObj *project);

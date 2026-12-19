@@ -26,8 +26,8 @@ static void test_version_and_identity(void)
     CHECK(strcmp(qwi_abi_library_id(), "quirewise_image_sdk") == 0);
     CHECK(qwi_version_string() != NULL);
     CHECK(strcmp(qwi_version_string(), QWI_VERSION_STRING) == 0);
-    CHECK(strcmp(qwi_version_string(), "0.1.0") == 0);
-    CHECK(QWI_VERSION_MAJOR == 0 && QWI_VERSION_MINOR == 1 && QWI_VERSION_PATCH == 0);
+    CHECK(strcmp(qwi_version_string(), "0.2.0") == 0);
+    CHECK(QWI_VERSION_MAJOR == 0 && QWI_VERSION_MINOR == 2 && QWI_VERSION_PATCH == 0);
 }
 
 static void test_abi_check_accepts_header_layout(void)
@@ -45,7 +45,7 @@ static void test_abi_check_accepts_header_layout(void)
     CHECK(info.version_patch == (uint32_t)QWI_VERSION_PATCH);
     CHECK(info.reserved == 0u);
     CHECK(info.library_id != NULL && strcmp(info.library_id, QWI_LIBRARY_ID) == 0);
-    CHECK(info.version_string != NULL && strcmp(info.version_string, "0.1.0") == 0);
+    CHECK(info.version_string != NULL && strcmp(info.version_string, "0.2.0") == 0);
 
     /* A successful operational call clears the thread-local error record. */
     CHECK(qwi_error_get(&error) == QWI_OK);
@@ -201,6 +201,8 @@ static void test_capability_table(void)
         "open.rgba8",    "open.png.static8", "open.ir.text",   "open.ir.binary",
         "snapshot.immutable", "edit.duplicate", "edit.grayscale", "edit.undo",
         "render.rgba8",  "encode.png",       "save.ir.text",   "save.ir.binary",
+        "open.jpeg",     "encode.jpeg",      "edit.crop",      "edit.rotate",
+        "edit.scale",    "diagnostics.source", "diagnostics.encode",
     };
     const QwiCapability *capabilities = qwi_capabilities();
     size_t count = 0u;
@@ -225,13 +227,21 @@ static void test_capability_table(void)
     /* The table is static: two calls return the same pointer. */
     CHECK(qwi_capabilities() == capabilities);
 
-    /* The negative space that M2 does not implement is not published. */
+    /* Features outside ABI 1 are never published as capabilities. */
     for (index = 0u; index < count; index++) {
-        CHECK(strstr(capabilities[index].id, "jpeg") == NULL);
-        CHECK(strstr(capabilities[index].id, "crop") == NULL);
-        CHECK(strstr(capabilities[index].id, "resize") == NULL);
         CHECK(strstr(capabilities[index].id, "animate") == NULL);
+        CHECK(strstr(capabilities[index].id, "resize") == NULL);
+        CHECK(strstr(capabilities[index].id, "blend") == NULL);
+        CHECK(strstr(capabilities[index].id, "jpeg2000") == NULL);
     }
+    /* M3 additions are published under their exact ids. */
+    CHECK(strcmp(capabilities[12].id, "open.jpeg") == 0);
+    CHECK(strcmp(capabilities[13].id, "encode.jpeg") == 0);
+    CHECK(strcmp(capabilities[14].id, "edit.crop") == 0);
+    CHECK(strcmp(capabilities[15].id, "edit.rotate") == 0);
+    CHECK(strcmp(capabilities[16].id, "edit.scale") == 0);
+    CHECK(strcmp(capabilities[17].id, "diagnostics.source") == 0);
+    CHECK(strcmp(capabilities[18].id, "diagnostics.encode") == 0);
 }
 
 static void test_stable_names(void)
@@ -253,6 +263,7 @@ static void test_stable_names(void)
         { QWI_E_STATE, "state" },
         { QWI_E_NOT_FOUND, "not_found" },
         { QWI_E_OUT_OF_RANGE, "out_of_range" },
+        { QWI_E_FIDELITY, "fidelity" },
     };
     static const struct {
         QwiErrorCategory category;
@@ -301,6 +312,7 @@ static void test_stable_names(void)
     CHECK((int)QWI_E_STATE == 10);
     CHECK((int)QWI_E_NOT_FOUND == 11);
     CHECK((int)QWI_E_OUT_OF_RANGE == 12);
+    CHECK((int)QWI_E_FIDELITY == 13);
     CHECK((int)QWI_ERROR_NONE == 0);
     CHECK((int)QWI_ERROR_INCOMPATIBLE_LIBRARY == 1);
     CHECK((int)QWI_ERROR_INTERNAL == 11);

@@ -198,21 +198,23 @@ void main() {
       }
     });
 
-    test('JPEG encode is unsupported and never silently substitutes PNG', () async {
+    test('JPEG export refuses non-opaque canvases with fidelityLoss (no flattening)', () async {
       final ImageProject project = await runtime.openBytes(readFixture('transparent-2x2.png'));
       try {
         final ImageSnapshot snapshot = await project.snapshot();
         try {
           try {
             final Uint8List encoded = await snapshot.encode(ImageOutput.jpeg);
-            fail('JPEG must be rejected, got ${encoded.length} bytes');
+            fail('JPEG must be rejected for non-opaque pixels, got ${encoded.length} bytes');
           } on ImageSdkException catch (error) {
-            expect(error.code, ImageFailure.unsupported);
+            expect(error.code, ImageFailure.fidelityLoss);
             expect(error.operation, 'qwi_encode');
-            expect(error.detail, 'encode.jpeg.unsupported');
-            expect(error.message, contains('JPEG'));
+            expect(error.detail, 'encode.jpeg.alpha_not_opaque');
+            expect(error.message, contains('alpha 0'));
+            expect(error.message, contains('never dropped'));
           }
-          // The snapshot is still usable for the supported target.
+          expect((await snapshot.diagnostics()).opaque, isFalse);
+          // The snapshot is still usable for PNG, byte-exact straight alpha.
           final Uint8List png = await snapshot.encode(ImageOutput.png);
           expect(png.length, greaterThan(33));
           final ImageProject flat = await runtime.openBytes(png);

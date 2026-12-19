@@ -10,8 +10,10 @@ EXPORTS
     qwi_capabilities
     qwi_context_create
     qwi_context_release
+    qwi_crop
     qwi_duplicate
     qwi_encode
+    qwi_encode_diagnostics
     qwi_error_category
     qwi_error_category_name
     qwi_error_get
@@ -23,8 +25,11 @@ EXPORTS
     qwi_open_ir
     qwi_project_release
     qwi_render
+    qwi_rotate
     qwi_save_ir
+    qwi_scale
     qwi_snapshot
+    qwi_snapshot_diagnostics
     qwi_snapshot_release
     qwi_status_name
     qwi_undo

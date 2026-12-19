@@ -58,6 +58,13 @@ const List<String> expectedCapabilities = <String>[
   'encode.png',
   'save.ir.text',
   'save.ir.binary',
+  'open.jpeg',
+  'encode.jpeg',
+  'edit.crop',
+  'edit.rotate',
+  'edit.scale',
+  'diagnostics.source',
+  'diagnostics.encode',
 ];
 
 /// Loads a fresh runtime from the explicit [QWI_LIBRARY] path.

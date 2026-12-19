@@ -115,7 +115,8 @@ QwiStatus qwi__check_geometry(QwiContext *context, uint32_t width, uint32_t heig
 
 /* Takes ownership of rgba_taken on every path (frees it on failure). */
 QwiStatus qwi__project_from_rgba_owned(QwiContext *context, uint32_t width, uint32_t height,
-                                       uint8_t *rgba_taken, QwiProject **out_project)
+                                       uint8_t *rgba_taken, const QwiSourceInfo *source,
+                                       QwiProject **out_project)
 {
     QwiState *state = NULL;
     QwiResource *resource = NULL;
@@ -129,6 +130,9 @@ QwiStatus qwi__project_from_rgba_owned(QwiContext *context, uint32_t width, uint
         free(rgba_taken);
         return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
                          "out of memory allocating the project state");
+    }
+    if (source != NULL) {
+        state->source = *source;
     }
     resource = qwi__resource_new("source", width, height, rgba_taken);
     if (resource == NULL) {
@@ -222,7 +226,7 @@ QwiStatus qwi_from_rgba(QwiContext *context, uint32_t width, uint32_t height,
                          (unsigned long long)required);
     }
     memcpy(copy, rgba, required);
-    return qwi__project_from_rgba_owned(context, width, height, copy, out_project);
+    return qwi__project_from_rgba_owned(context, width, height, copy, NULL, out_project);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -392,9 +396,11 @@ static QwiStatus qwi_png_inspect(QwiContext *context, const uint8_t *data, size_
     return QWI_OK;
 }
 
-/* Expand the Image decoder result into a tight straight RGBA8 buffer. */
-static QwiStatus qwi_png_expand(const QwImagePixels *pixels, uint32_t width, uint32_t height,
-                                uint8_t **out_rgba)
+/* Expand an Image decoder result (GRAY8, RGB24 or RGBA32) into a tight
+ * straight RGBA8 buffer.  For RGB24/GRAY8 the missing alpha is 255; RGBA32 is
+ * copied byte-for-byte (straight alpha, never premultiplied). */
+static QwiStatus qwi_image_expand(const QwImagePixels *pixels, uint32_t width, uint32_t height,
+                                  uint8_t **out_rgba)
 {
     size_t row_bytes = (size_t)width * 4u;
     size_t total = row_bytes * (size_t)height;
@@ -459,6 +465,311 @@ static QwiStatus qwi_png_expand(const QwImagePixels *pixels, uint32_t width, uin
     return QWI_OK;
 }
 
+/* ------------------------------------------------------------------------- */
+/* JPEG input (M3), through Quirewise::Image pixels API                      */
+/* ------------------------------------------------------------------------- */
+
+typedef struct QwiJpegInfo {
+    uint32_t width;
+    uint32_t height;
+    uint32_t exif_orientation;   /* raw EXIF Orientation 0..8; 0 when absent */
+    uint32_t metadata_discarded; /* nonzero when APP1..APP15 or COM was present */
+} QwiJpegInfo;
+
+static uint32_t qwi_le16(const uint8_t *bytes)
+{
+    return (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8);
+}
+
+static uint32_t qwi_le32(const uint8_t *bytes)
+{
+    return (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) | ((uint32_t)bytes[2] << 16) |
+           ((uint32_t)bytes[3] << 24);
+}
+
+static uint32_t qwi_be16(const uint8_t *bytes)
+{
+    return ((uint32_t)bytes[0] << 8) | (uint32_t)bytes[1];
+}
+
+/*
+ * Read EXIF Orientation (tag 0x0112) from an APP1 payload after the
+ * "Exif\0\0" identifier.  Bounds-checked against the segment length only; a
+ * malformed EXIF block is ignored (returns 0) and never fails the decode,
+ * because metadata is not applied and is not needed to decode pixels.
+ */
+static uint32_t qwi_exif_orientation(const uint8_t *payload, size_t length)
+{
+    const uint8_t *tiff;
+    size_t tlen;
+    int little;
+    uint32_t magic;
+    uint32_t ifd_offset;
+    uint32_t count;
+    uint32_t index;
+    size_t position;
+
+    if (length < 14u || memcmp(payload, "Exif\0\0", 6u) != 0) {
+        return 0u;
+    }
+    tiff = payload + 6u;
+    tlen = length - 6u;
+    if (tiff[0] == 'I' && tiff[1] == 'I') {
+        little = 1;
+    } else if (tiff[0] == 'M' && tiff[1] == 'M') {
+        little = 0;
+    } else {
+        return 0u;
+    }
+    magic = little ? qwi_le16(tiff + 2u) : qwi_be16(tiff + 2u);
+    if (magic != 42u) {
+        return 0u;
+    }
+    ifd_offset = little ? qwi_le32(tiff + 4u) : (uint32_t)qwi_png_be32(tiff + 4u);
+    if ((uint64_t)ifd_offset + 2u > (uint64_t)tlen) {
+        return 0u;
+    }
+    count = little ? qwi_le16(tiff + ifd_offset) : qwi_be16(tiff + ifd_offset);
+    position = (size_t)ifd_offset + 2u;
+    if ((uint64_t)count * 12u + (uint64_t)position > (uint64_t)tlen) {
+        return 0u;
+    }
+    for (index = 0u; index < count; index++) {
+        const uint8_t *entry = tiff + position + (size_t)index * 12u;
+        const uint32_t tag = little ? qwi_le16(entry) : qwi_be16(entry);
+
+        if (tag == 0x0112u) {
+            const uint32_t type = little ? qwi_le16(entry + 2u) : qwi_be16(entry + 2u);
+            const uint32_t count_value =
+                little ? qwi_le32(entry + 4u) : (uint32_t)qwi_png_be32(entry + 4u);
+            uint32_t value;
+
+            if (type != 3u || count_value < 1u) {
+                return 0u;
+            }
+            value = little ? qwi_le16(entry + 8u) : qwi_be16(entry + 8u);
+            return value >= 1u && value <= 8u ? value : 0u;
+        }
+    }
+    return 0u;
+}
+
+/*
+ * Walk the JPEG marker stream up to the first SOS.  Extracts the frame
+ * dimensions, the raw EXIF orientation tag, whether metadata segments were
+ * present, and rejects truncated/malformed headers and unsupported sample
+ * precision before any decoder allocation.  Entropy-coded data is not
+ * inspected here; Image's decoder validates and decodes it next.
+ */
+static QwiStatus qwi_jpeg_inspect(QwiContext *context, const uint8_t *data, size_t size,
+                                  QwiJpegInfo *out_info)
+{
+    size_t position = 2u;
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    uint32_t orientation = 0u;
+    uint32_t metadata = 0u;
+    int saw_sof = 0;
+    int saw_sos = 0;
+
+    memset(out_info, 0, sizeof(*out_info));
+    while (position < size) {
+        uint8_t marker;
+        size_t segment_length;
+        size_t payload_length;
+        const uint8_t *payload;
+
+        if (size - position < 2u) {
+            break;
+        }
+        if (data[position] != 0xFFu) {
+            return qwi__fail(QWI_E_CORRUPT, QWI_ERROR_MALFORMED, "jpeg.header",
+                             "JPEG marker stream is malformed at byte %llu (expected 0xFF)",
+                             (unsigned long long)position);
+        }
+        while (position < size && data[position] == 0xFFu) {
+            position++;
+        }
+        if (position >= size) {
+            break;
+        }
+        marker = data[position++];
+        if (marker == 0xD8u || marker == 0x01u || (marker >= 0xD0u && marker <= 0xD7u)) {
+            continue; /* standalone markers carry no length */
+        }
+        if (marker == 0xD9u) {
+            break; /* EOI before any SOS: truncated */
+        }
+        if (size - position < 2u) {
+            break;
+        }
+        segment_length = qwi_be16(data + position);
+        if (segment_length < 2u || segment_length > size - position) {
+            return qwi__fail(QWI_E_CORRUPT, QWI_ERROR_MALFORMED, "jpeg.header",
+                             "JPEG segment 0xFF%02X at byte %llu declares length %llu but "
+                             "only %llu bytes remain",
+                             (unsigned)marker, (unsigned long long)(position - 2u),
+                             (unsigned long long)segment_length,
+                             (unsigned long long)(size - position));
+        }
+        payload = data + position + 2u;
+        payload_length = segment_length - 2u;
+        if (marker == 0xDAu) {
+            saw_sos = 1;
+            break;
+        }
+        if ((marker >= 0xC0u && marker <= 0xCFu) && marker != 0xC4u && marker != 0xC8u &&
+            marker != 0xCCu) {
+            /* SOF: length, precision, height, width, component count. */
+            uint32_t precision;
+            uint32_t frame_height;
+            uint32_t frame_width;
+            uint32_t components;
+
+            if (payload_length < 6u) {
+                return qwi__fail(QWI_E_CORRUPT, QWI_ERROR_MALFORMED, "jpeg.header",
+                                 "JPEG frame header (0xFF%02X) is too short (%llu payload "
+                                 "bytes)",
+                                 (unsigned)marker, (unsigned long long)payload_length);
+            }
+            precision = payload[0];
+            frame_height = qwi_be16(payload + 1u);
+            frame_width = qwi_be16(payload + 3u);
+            components = payload[5];
+            if (precision != 8u) {
+                return qwi__fail(QWI_E_UNSUPPORTED, QWI_ERROR_UNSUPPORTED, "jpeg.precision",
+                                 "JPEG sample precision is %u bits; ABI 1 supports only "
+                                 "8-bit JPEG precision",
+                                 (unsigned)precision);
+            }
+            if (frame_width == 0u || frame_height == 0u || components == 0u) {
+                return qwi__fail(QWI_E_CORRUPT, QWI_ERROR_MALFORMED, "jpeg.header",
+                                 "JPEG frame header declares invalid dimensions %ux%u or "
+                                 "zero components",
+                                 (unsigned)frame_width, (unsigned)frame_height);
+            }
+            if (!saw_sof) {
+                width = frame_width;
+                height = frame_height;
+                saw_sof = 1;
+            }
+        } else if (marker == 0xE1u && payload_length >= 6u &&
+                   memcmp(payload, "Exif\0\0", 6u) == 0) {
+            metadata = 1u;
+            if (orientation == 0u) {
+                orientation = qwi_exif_orientation(payload, payload_length);
+            }
+        } else if ((marker >= 0xE1u && marker <= 0xEFu) || marker == 0xFEu) {
+            metadata = 1u; /* APP1..APP15 or COM: ignored, never applied */
+        }
+        position += segment_length;
+    }
+
+    if (!saw_sof || !saw_sos) {
+        return qwi__fail(QWI_E_CORRUPT, QWI_ERROR_MALFORMED, "jpeg.header",
+                         "JPEG is truncated or malformed: %s",
+                         !saw_sof ? "no complete SOF frame header before the end of input"
+                                  : "no SOS scan header before the end of input");
+    }
+    if (width > context->max_dimension || height > context->max_dimension) {
+        return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "limit.dimension",
+                         "JPEG declares %ux%u pixels, above the configured max_dimension "
+                         "of %u",
+                         (unsigned)width, (unsigned)height,
+                         (unsigned)context->max_dimension);
+    }
+    if ((uint64_t)width * (uint64_t)height > context->max_pixels) {
+        return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "limit.pixels",
+                         "JPEG declares %u x %u = %llu pixels, above the configured "
+                         "max_pixels of %llu",
+                         (unsigned)width, (unsigned)height,
+                         (unsigned long long)((uint64_t)width * (uint64_t)height),
+                         (unsigned long long)context->max_pixels);
+    }
+    out_info->width = width;
+    out_info->height = height;
+    out_info->exif_orientation = orientation;
+    out_info->metadata_discarded = metadata;
+    return QWI_OK;
+}
+
+static QwiStatus qwi_open_jpeg(QwiContext *context, const uint8_t *data, size_t size,
+                               QwiProject **out_project)
+{
+    QwiJpegInfo info;
+    QwImagePixels pixels;
+    QwImagePixelsDecodeOptions options;
+    QwStatus image_status;
+    uint8_t *rgba = NULL;
+    QwiSourceInfo source;
+    QwiStatus status;
+
+    status = qwi_jpeg_inspect(context, data, size, &info);
+    if (status != QWI_OK) {
+        return status;
+    }
+
+    qwimage_pixels_decode_options_init(&options);
+    options.max_width = context->max_dimension;
+    options.max_height = context->max_dimension;
+    options.max_pixels = (size_t)context->max_pixels;
+    options.max_decoded_bytes = (size_t)context->max_pixels * 4u;
+    memset(&pixels, 0, sizeof(pixels));
+    image_status = qwimage_pixels_decode_ex(data, size, &pixels, &options);
+    if (image_status != QW_STATUS_OK) {
+        qwimage_pixels_release(&pixels);
+        switch (image_status) {
+        case QW_STATUS_ERR_OUT_OF_MEMORY:
+            return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                             "image decoder ran out of memory while decoding JPEG");
+        case QW_STATUS_ERR_RESOURCE_LIMIT:
+            return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "jpeg.limit",
+                             "image decoder resource limit reached while decoding JPEG");
+        case QW_STATUS_ERR_UNSUPPORTED:
+        case QW_STATUS_ERR_EXTERNAL_DECODER_REQUIRED:
+            return qwi__fail(QWI_E_UNSUPPORTED, QWI_ERROR_UNSUPPORTED, "jpeg.unsupported",
+                             "image decoder does not support this JPEG variant (status %d)",
+                             (int)image_status);
+        case QW_STATUS_ERR_CANCELLED:
+        case QW_STATUS_ERR_IO:
+            return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                             "unexpected decoder status %d while decoding JPEG",
+                             (int)image_status);
+        case QW_STATUS_ERR_FORMAT:
+        case QW_STATUS_ERR_DECODE:
+        case QW_STATUS_ERR_EMPTY:
+        case QW_STATUS_ERR_SECURITY:
+        case QW_STATUS_ERR_INVALID_ARGUMENT:
+        default:
+            return qwi__fail(QWI_E_CORRUPT, QWI_ERROR_MALFORMED, "jpeg.decode",
+                             "JPEG is malformed, truncated or corrupt (decoder status %d)",
+                             (int)image_status);
+        }
+    }
+    if ((pixels.format != QWIMAGE_PIXEL_RGB24 && pixels.format != QWIMAGE_PIXEL_GRAY8) ||
+        pixels.width != info.width || pixels.height != info.height) {
+        const uint32_t format = (uint32_t)pixels.format;
+        const uint32_t got_width = pixels.width;
+        const uint32_t got_height = pixels.height;
+        qwimage_pixels_release(&pixels);
+        return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.invariant",
+                         "JPEG decoder returned format %u at %ux%u for a %ux%u frame; ABI 1 "
+                         "expects opaque RGB24 or GRAY8 output",
+                         (unsigned)format, (unsigned)got_width, (unsigned)got_height,
+                         (unsigned)info.width, (unsigned)info.height);
+    }
+    status = qwi_image_expand(&pixels, info.width, info.height, &rgba);
+    qwimage_pixels_release(&pixels);
+    if (status != QWI_OK) {
+        return status;
+    }
+    source.format = (uint32_t)QWI_SOURCE_JPEG;
+    source.exif_orientation = info.exif_orientation;
+    source.metadata_discarded = info.metadata_discarded;
+    return qwi__project_from_rgba_owned(context, info.width, info.height, rgba, &source,
+                                        out_project);
+}
+
 QwiStatus qwi_open_bytes(QwiContext *context, const uint8_t *data, size_t size,
                          QwiProject **out_project)
 {
@@ -471,6 +782,7 @@ QwiStatus qwi_open_bytes(QwiContext *context, const uint8_t *data, size_t size,
     QwImagePixelsDecodeOptions options;
     QwStatus image_status;
     uint8_t *rgba = NULL;
+    QwiSourceInfo source;
 
     qwi__error_reset("qwi_open_bytes");
     if (out_project == NULL) {
@@ -484,24 +796,29 @@ QwiStatus qwi_open_bytes(QwiContext *context, const uint8_t *data, size_t size,
     }
     if (data == NULL) {
         return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "argument.null",
-                         "data is NULL; pass the encoded PNG bytes and their length");
+                         "data is NULL; pass the encoded PNG/JPEG bytes and their length");
     }
     if (size == 0u) {
         return qwi__fail(QWI_E_CORRUPT, QWI_ERROR_MALFORMED, "input.empty",
-                         "PNG input is empty");
+                         "encoded input is empty (expected PNG or JPEG bytes)");
     }
     if ((uint64_t)size > context->max_encoded_bytes) {
         return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "input.too_large",
-                         "PNG input is %llu bytes, above the configured max_encoded_bytes "
+                         "encoded input is %llu bytes, above the configured max_encoded_bytes "
                          "of %llu",
                          (unsigned long long)size,
                          (unsigned long long)context->max_encoded_bytes);
     }
+    /* JPEG: SOI (FF D8).  Content detection only; no filename/extension. */
+    if (size >= 2u && data[0] == 0xFFu && data[1] == 0xD8u) {
+        return qwi_open_jpeg(context, data, size, out_project);
+    }
     signature_bytes = size < 8u ? size : 8u;
     if (memcmp(data, qwi_png_signature, signature_bytes) != 0) {
         return qwi__fail(QWI_E_UNSUPPORTED, QWI_ERROR_UNSUPPORTED, "png.signature",
-                         "input is not a PNG (bad signature); qwi_open_bytes accepts static "
-                         "PNG only — use qwi_open_ir for QWIR/QWB project bytes");
+                         "input is neither PNG nor JPEG (bad signature); qwi_open_bytes "
+                         "accepts static 8-bit PNG and JPEG only — use qwi_open_ir for "
+                         "QWIR/QWB project bytes");
     }
     if (size < 8u) {
         return qwi__fail(QWI_E_CORRUPT, QWI_ERROR_MALFORMED, "png.truncated",
@@ -535,12 +852,15 @@ QwiStatus qwi_open_bytes(QwiContext *context, const uint8_t *data, size_t size,
         qwimage_pixels_release(&pixels);
         return qwi__fail_image_decode(image_status, "decoding PNG pixels");
     }
-    status = qwi_png_expand(&pixels, width, height, &rgba);
+    status = qwi_image_expand(&pixels, width, height, &rgba);
     qwimage_pixels_release(&pixels);
     if (status != QWI_OK) {
         return status;
     }
-    return qwi__project_from_rgba_owned(context, width, height, rgba, out_project);
+    source.format = (uint32_t)QWI_SOURCE_PNG;
+    source.exif_orientation = 0u;
+    source.metadata_discarded = 0u;
+    return qwi__project_from_rgba_owned(context, width, height, rgba, &source, out_project);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -999,4 +1319,545 @@ QwiStatus qwi_undo(QwiProject *project)
     object->current = object->undo[object->undo_count];
     object->undo[object->undo_count] = NULL;
     return QWI_OK;
+}
+
+/* ------------------------------------------------------------------------- */
+/* M3 canvas transforms: crop, clockwise right-angle rotate, rational scale  */
+/* ------------------------------------------------------------------------- */
+
+typedef struct QwiResourceMapEntry {
+    const QwiResource *source;
+    QwiResource *created; /* owned reference while the transform is being built */
+} QwiResourceMapEntry;
+
+static void qwi_map_cleanup(QwiState *next, QwiResourceMapEntry *map, uint32_t map_count)
+{
+    uint32_t index;
+
+    if (next != NULL) {
+        qwi__state_unref(next);
+    }
+    if (map != NULL) {
+        for (index = 0u; index < map_count; index++) {
+            qwi__resource_unref(map[index].created);
+        }
+        free(map);
+    }
+}
+
+typedef struct QwiCropEntry {
+    const QwiResource *source;
+    uint32_t left;
+    uint32_t top;
+    uint32_t width;
+    uint32_t height;
+    QwiResource *created; /* owned reference while the transform is being built */
+} QwiCropEntry;
+
+static void qwi_crop_cleanup(QwiState *next, QwiCropEntry *entries, uint32_t entry_count)
+{
+    uint32_t index;
+
+    if (next != NULL) {
+        qwi__state_unref(next);
+    }
+    if (entries != NULL) {
+        for (index = 0u; index < entry_count; index++) {
+            qwi__resource_unref(entries[index].created);
+        }
+        free(entries);
+    }
+}
+
+QwiStatus qwi_crop(QwiProject *project, int64_t x, int64_t y, uint32_t width, uint32_t height)
+{
+    QwiProjectObj *object;
+    QwiState *current;
+    QwiState *next = NULL;
+    QwiCropEntry *entries = NULL;
+    uint32_t entry_count = 0u;
+    uint32_t index;
+    QwiStatus status;
+
+    qwi__error_reset("qwi_crop");
+    object = (QwiProjectObj *)qwi__resolve_handle(project, QWI_HANDLE_PROJECT);
+    if (object == NULL) {
+        return qwi__last_status();
+    }
+    current = object->current;
+    if (x < 0 || y < 0 || width == 0u || height == 0u) {
+        return qwi__fail(QWI_E_OUT_OF_RANGE, QWI_ERROR_OUT_OF_RANGE, "crop.region",
+                         "crop rectangle origin (%lld, %lld) and size %ux%u must have a "
+                         "non-negative origin and positive width and height",
+                         (long long)x, (long long)y, (unsigned)width, (unsigned)height);
+    }
+    if ((uint64_t)x + (uint64_t)width > (uint64_t)current->width ||
+        (uint64_t)y + (uint64_t)height > (uint64_t)current->height) {
+        return qwi__fail(QWI_E_OUT_OF_RANGE, QWI_ERROR_OUT_OF_RANGE, "crop.out_of_bounds",
+                         "crop rectangle origin (%lld, %lld) with size %ux%u extends outside "
+                         "the %ux%u canvas; out-of-canvas crops are rejected, never clamped",
+                         (long long)x, (long long)y, (unsigned)width, (unsigned)height,
+                         (unsigned)current->width, (unsigned)current->height);
+    }
+    status = qwi__check_geometry(object->context, width, height);
+    if (status != QWI_OK) {
+        return status;
+    }
+
+    next = qwi__state_new(current->canvas_id, width, height);
+    if (next == NULL) {
+        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                         "out of memory allocating the cropped project state");
+    }
+    next->source = current->source;
+    if (current->placement_count > 0u) {
+        next->placements =
+            (QwiPlacement *)calloc((size_t)current->placement_count, sizeof(QwiPlacement));
+        entries = (QwiCropEntry *)calloc((size_t)current->placement_count, sizeof(QwiCropEntry));
+        if (next->placements == NULL || entries == NULL) {
+            qwi_crop_cleanup(next, entries, 0u);
+            return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                             "out of memory allocating placement/clip records for crop");
+        }
+    }
+
+    for (index = 0u; index < current->placement_count; index++) {
+        const QwiPlacement *old = &current->placements[index];
+        const QwiResource *resource = old->resource;
+        const int64_t px = old->x;
+        const int64_t py = old->y;
+        const int64_t pw = (int64_t)resource->width;
+        const int64_t ph = (int64_t)resource->height;
+        int64_t ix0;
+        int64_t iy0;
+        int64_t ix1;
+        int64_t iy1;
+        int64_t nx;
+        int64_t ny;
+        int64_t nw;
+        int64_t nh;
+        QwiPlacement *placed;
+        QwiResource *use = NULL;
+
+        ix0 = px > x ? px : x;
+        iy0 = py > y ? py : y;
+        ix1 = px + pw < x + (int64_t)width ? px + pw : x + (int64_t)width;
+        iy1 = py + ph < y + (int64_t)height ? py + ph : y + (int64_t)height;
+        if (ix0 >= ix1 || iy0 >= iy1) {
+            continue; /* wholly outside the crop rectangle: dropped */
+        }
+        nx = ix0 - x;
+        ny = iy0 - y;
+        nw = ix1 - ix0;
+        nh = iy1 - iy0;
+
+        /* Append the placement first so derived resource ids are also checked
+         * against this placement's instance id.  It is sorted by order because
+         * the old placements are sorted and orders are kept. */
+        placed = &next->placements[next->placement_count++];
+        memset(placed, 0, sizeof(*placed));
+        qwi__copy_cstr(placed->id, sizeof(placed->id), old->id);
+        placed->x = nx;
+        placed->y = ny;
+        placed->order = old->order;
+
+        if (nw == pw && nh == ph) {
+            /* Wholly inside: keep the exact same resource object (sharing). */
+            qwi__resource_ref((QwiResource *)resource);
+            placed->resource = (QwiResource *)resource;
+            continue;
+        }
+        {
+            const uint32_t left = (uint32_t)(ix0 - px);
+            const uint32_t top = (uint32_t)(iy0 - py);
+            const uint32_t w = (uint32_t)nw;
+            const uint32_t h = (uint32_t)nh;
+            uint32_t search;
+
+            for (search = 0u; search < entry_count; search++) {
+                if (entries[search].source == resource && entries[search].left == left &&
+                    entries[search].top == top && entries[search].width == w &&
+                    entries[search].height == h) {
+                    use = entries[search].created;
+                    break;
+                }
+            }
+            if (use == NULL) {
+                const size_t row_bytes = (size_t)w * 4u;
+                const size_t total = row_bytes * (size_t)h;
+                uint8_t *pixels = (uint8_t *)malloc(total);
+                char suffix[64];
+                char base_id[QWI_ID_MAX];
+                char new_id[QWI_ID_MAX];
+                int written;
+                size_t suffix_length;
+                size_t keep;
+                size_t old_length;
+                uint32_t row;
+
+                if (pixels == NULL) {
+                    qwi_crop_cleanup(next, entries, entry_count);
+                    return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                                     "out of memory allocating a %ux%u cropped resource "
+                                     "(%llu bytes)",
+                                     (unsigned)w, (unsigned)h, (unsigned long long)total);
+                }
+                for (row = 0u; row < h; row++) {
+                    const size_t source_offset =
+                        (((size_t)top + (size_t)row) * (size_t)resource->width + (size_t)left) *
+                        4u;
+                    memcpy(pixels + (size_t)row * row_bytes, resource->rgba + source_offset,
+                           row_bytes);
+                }
+                written = snprintf(suffix, sizeof(suffix), "-crop-%u-%u-%u-%u", (unsigned)left,
+                                   (unsigned)top, (unsigned)w, (unsigned)h);
+                suffix_length = written > 0 ? (size_t)written : 0u;
+                if (written < 0 || suffix_length >= (size_t)(QWI_ID_MAX - 1)) {
+                    free(pixels);
+                    qwi_crop_cleanup(next, entries, entry_count);
+                    return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.invariant",
+                                     "derived crop resource id suffix did not fit");
+                }
+                keep = (size_t)(QWI_ID_MAX - 1) - suffix_length;
+                old_length = strlen(resource->id);
+                if (old_length < keep) {
+                    keep = old_length;
+                }
+                memcpy(base_id, resource->id, keep);
+                memcpy(base_id + keep, suffix, suffix_length + 1u);
+                qwi__state_unique_id(next, base_id, new_id);
+                use = qwi__resource_new(new_id, w, h, pixels);
+                if (use == NULL) {
+                    free(pixels);
+                    qwi_crop_cleanup(next, entries, entry_count);
+                    return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                                     "out of memory allocating the cropped resource record");
+                }
+                entries[entry_count].source = resource;
+                entries[entry_count].left = left;
+                entries[entry_count].top = top;
+                entries[entry_count].width = w;
+                entries[entry_count].height = h;
+                entries[entry_count].created = use;
+                entry_count++;
+            }
+            qwi__resource_ref(use);
+            placed->resource = use;
+        }
+    }
+
+    status = qwi_commit_edit(object, next);
+    qwi_crop_cleanup(NULL, entries, entry_count);
+    return status;
+}
+
+QwiStatus qwi_rotate(QwiProject *project, uint32_t quarter_turns)
+{
+    QwiProjectObj *object;
+    QwiState *current;
+    QwiState *next = NULL;
+    QwiResourceMapEntry *map = NULL;
+    uint32_t map_count = 0u;
+    uint32_t new_width;
+    uint32_t new_height;
+    uint32_t index;
+    QwiStatus status;
+
+    qwi__error_reset("qwi_rotate");
+    object = (QwiProjectObj *)qwi__resolve_handle(project, QWI_HANDLE_PROJECT);
+    if (object == NULL) {
+        return qwi__last_status();
+    }
+    if (quarter_turns != 1u && quarter_turns != 2u && quarter_turns != 3u) {
+        return qwi__fail(QWI_E_OUT_OF_RANGE, QWI_ERROR_OUT_OF_RANGE, "rotate.quarters",
+                         "quarter_turns must be 1 (90 CW), 2 (180) or 3 (270 CW); got %u "
+                         "(0 and values above 3 are rejected)",
+                         (unsigned)quarter_turns);
+    }
+    current = object->current;
+    if (quarter_turns == 2u) {
+        new_width = current->width;
+        new_height = current->height;
+    } else {
+        new_width = current->height;
+        new_height = current->width;
+    }
+    status = qwi__check_geometry(object->context, new_width, new_height);
+    if (status != QWI_OK) {
+        return status;
+    }
+
+    next = qwi__state_new(current->canvas_id, new_width, new_height);
+    if (next == NULL) {
+        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                         "out of memory allocating the rotated project state");
+    }
+    next->source = current->source;
+    if (current->placement_count > 0u) {
+        next->placements =
+            (QwiPlacement *)calloc((size_t)current->placement_count, sizeof(QwiPlacement));
+        map = (QwiResourceMapEntry *)calloc((size_t)current->placement_count,
+                                            sizeof(QwiResourceMapEntry));
+        if (next->placements == NULL || map == NULL) {
+            qwi_map_cleanup(next, map, 0u);
+            return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                             "out of memory allocating rotation records");
+        }
+    }
+
+    for (index = 0u; index < current->placement_count; index++) {
+        const QwiPlacement *old = &current->placements[index];
+        const QwiResource *resource = old->resource;
+        const uint32_t w = resource->width;
+        const uint32_t h = resource->height;
+        const uint32_t rw = quarter_turns == 2u ? w : h;
+        const uint32_t rh = quarter_turns == 2u ? h : w;
+        QwiResource *rotated = NULL;
+        QwiPlacement *placed;
+        uint32_t search;
+        uint32_t ny;
+        uint32_t nx;
+
+        for (search = 0u; search < map_count; search++) {
+            if (map[search].source == resource) {
+                rotated = map[search].created;
+                break;
+            }
+        }
+        if (rotated == NULL) {
+            uint8_t *pixels = (uint8_t *)malloc((size_t)rw * (size_t)rh * 4u);
+            if (pixels == NULL) {
+                qwi_map_cleanup(next, map, map_count);
+                return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                                 "out of memory allocating a %ux%u rotated resource",
+                                 (unsigned)rw, (unsigned)rh);
+            }
+            for (ny = 0u; ny < rh; ny++) {
+                for (nx = 0u; nx < rw; nx++) {
+                    size_t old_index;
+                    if (quarter_turns == 1u) {
+                        old_index = (size_t)(h - 1u - nx) * (size_t)w + (size_t)ny;
+                    } else if (quarter_turns == 2u) {
+                        old_index = (size_t)(h - 1u - ny) * (size_t)w + (size_t)(w - 1u - nx);
+                    } else {
+                        old_index = (size_t)nx * (size_t)w + (size_t)(w - 1u - ny);
+                    }
+                    memcpy(pixels + ((size_t)ny * (size_t)rw + (size_t)nx) * 4u,
+                           resource->rgba + old_index * 4u, 4u);
+                }
+            }
+            rotated = qwi__resource_new(resource->id, rw, rh, pixels);
+            if (rotated == NULL) {
+                free(pixels);
+                qwi_map_cleanup(next, map, map_count);
+                return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                                 "out of memory allocating the rotated resource record");
+            }
+            map[map_count].source = resource;
+            map[map_count].created = rotated;
+            map_count++;
+        }
+        qwi__resource_ref(rotated);
+        placed = &next->placements[next->placement_count++];
+        memset(placed, 0, sizeof(*placed));
+        qwi__copy_cstr(placed->id, sizeof(placed->id), old->id);
+        placed->order = old->order;
+        placed->resource = rotated;
+        if (quarter_turns == 1u) {
+            placed->x = (int64_t)current->height - old->y - (int64_t)h;
+            placed->y = old->x;
+        } else if (quarter_turns == 2u) {
+            placed->x = (int64_t)current->width - old->x - (int64_t)w;
+            placed->y = (int64_t)current->height - old->y - (int64_t)h;
+        } else {
+            placed->x = old->y;
+            placed->y = (int64_t)current->width - old->x - (int64_t)w;
+        }
+    }
+
+    status = qwi_commit_edit(object, next);
+    qwi_map_cleanup(NULL, map, map_count);
+    return status;
+}
+
+static uint64_t qwi_scale_dimension(uint64_t value, uint64_t numerator, uint64_t denominator)
+{
+    uint64_t scaled = (value * numerator + denominator / 2u) / denominator;
+
+    return scaled == 0u ? 1u : scaled;
+}
+
+static uint32_t qwi_scale_sample(uint32_t destination, uint64_t numerator,
+                                 uint64_t denominator, uint32_t source_length)
+{
+    uint64_t source =
+        ((uint64_t)(2u * destination + 1u) * denominator) / (UINT64_C(2) * numerator);
+
+    if (source >= (uint64_t)source_length) {
+        source = (uint64_t)source_length - 1u;
+    }
+    return (uint32_t)source;
+}
+
+QwiStatus qwi_scale(QwiProject *project, uint32_t numerator, uint32_t denominator)
+{
+    QwiProjectObj *object;
+    QwiState *current;
+    QwiState *next = NULL;
+    QwiResourceMapEntry *map = NULL;
+    uint32_t map_count = 0u;
+    const uint64_t num = (uint64_t)numerator;
+    const uint64_t den = (uint64_t)denominator;
+    uint64_t new_width;
+    uint64_t new_height;
+    uint32_t index;
+    QwiStatus status;
+
+    qwi__error_reset("qwi_scale");
+    object = (QwiProjectObj *)qwi__resolve_handle(project, QWI_HANDLE_PROJECT);
+    if (object == NULL) {
+        return qwi__last_status();
+    }
+    if (numerator == 0u || denominator == 0u) {
+        return qwi__fail(QWI_E_OUT_OF_RANGE, QWI_ERROR_OUT_OF_RANGE, "scale.ratio",
+                         "scale numerator and denominator must both be positive (got "
+                         "%u/%u); zero is rejected",
+                         (unsigned)numerator, (unsigned)denominator);
+    }
+    current = object->current;
+    new_width = qwi_scale_dimension((uint64_t)current->width, num, den);
+    new_height = qwi_scale_dimension((uint64_t)current->height, num, den);
+    if (new_width > (uint64_t)object->context->max_dimension ||
+        new_height > (uint64_t)object->context->max_dimension) {
+        return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "limit.dimension",
+                         "scaling %ux%u by %u/%u gives %llux%llu, above the configured "
+                         "max_dimension of %u",
+                         (unsigned)current->width, (unsigned)current->height,
+                         (unsigned)numerator, (unsigned)denominator,
+                         (unsigned long long)new_width, (unsigned long long)new_height,
+                         (unsigned)object->context->max_dimension);
+    }
+    if (new_width * new_height > object->context->max_pixels) {
+        return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "limit.pixels",
+                         "scaling %ux%u by %u/%u gives %llux%llu = %llu pixels, above the "
+                         "configured max_pixels of %llu",
+                         (unsigned)current->width, (unsigned)current->height,
+                         (unsigned)numerator, (unsigned)denominator,
+                         (unsigned long long)new_width, (unsigned long long)new_height,
+                         (unsigned long long)(new_width * new_height),
+                         (unsigned long long)object->context->max_pixels);
+    }
+
+    next = qwi__state_new(current->canvas_id, (uint32_t)new_width, (uint32_t)new_height);
+    if (next == NULL) {
+        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                         "out of memory allocating the scaled project state");
+    }
+    next->source = current->source;
+    if (current->placement_count > 0u) {
+        next->placements =
+            (QwiPlacement *)calloc((size_t)current->placement_count, sizeof(QwiPlacement));
+        map = (QwiResourceMapEntry *)calloc((size_t)current->placement_count,
+                                            sizeof(QwiResourceMapEntry));
+        if (next->placements == NULL || map == NULL) {
+            qwi_map_cleanup(next, map, 0u);
+            return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                             "out of memory allocating scaling records");
+        }
+    }
+
+    for (index = 0u; index < current->placement_count; index++) {
+        const QwiPlacement *old = &current->placements[index];
+        const QwiResource *resource = old->resource;
+        QwiResource *scaled = NULL;
+        QwiPlacement *placed;
+        uint32_t search;
+        uint32_t w2;
+        uint32_t h2;
+        uint64_t nx;
+        uint64_t ny;
+
+        for (search = 0u; search < map_count; search++) {
+            if (map[search].source == resource) {
+                scaled = map[search].created;
+                break;
+            }
+        }
+        if (scaled == NULL) {
+            uint32_t *xs;
+            uint32_t *ys;
+            uint8_t *pixels;
+            uint32_t dy;
+            uint32_t dx;
+
+            w2 = (uint32_t)qwi_scale_dimension((uint64_t)resource->width, num, den);
+            h2 = (uint32_t)qwi_scale_dimension((uint64_t)resource->height, num, den);
+            if (w2 == 0u || h2 == 0u || (uint64_t)w2 > new_width ||
+                (uint64_t)h2 > new_height) {
+                qwi_map_cleanup(next, map, map_count);
+                return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.invariant",
+                                 "scaled resource size %ux%u does not fit the scaled canvas",
+                                 (unsigned)w2, (unsigned)h2);
+            }
+            xs = (uint32_t *)malloc((size_t)w2 * sizeof(uint32_t));
+            ys = (uint32_t *)malloc((size_t)h2 * sizeof(uint32_t));
+            pixels = (uint8_t *)malloc((size_t)w2 * (size_t)h2 * 4u);
+            if (xs == NULL || ys == NULL || pixels == NULL) {
+                free(xs);
+                free(ys);
+                free(pixels);
+                qwi_map_cleanup(next, map, map_count);
+                return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                                 "out of memory allocating a %ux%u scaled resource",
+                                 (unsigned)w2, (unsigned)h2);
+            }
+            for (dx = 0u; dx < w2; dx++) {
+                xs[dx] = qwi_scale_sample(dx, num, den, resource->width);
+            }
+            for (dy = 0u; dy < h2; dy++) {
+                ys[dy] = qwi_scale_sample(dy, num, den, resource->height);
+            }
+            for (dy = 0u; dy < h2; dy++) {
+                for (dx = 0u; dx < w2; dx++) {
+                    const size_t source_offset =
+                        ((size_t)ys[dy] * (size_t)resource->width + (size_t)xs[dx]) * 4u;
+                    memcpy(pixels + ((size_t)dy * (size_t)w2 + (size_t)dx) * 4u,
+                           resource->rgba + source_offset, 4u);
+                }
+            }
+            free(xs);
+            free(ys);
+            scaled = qwi__resource_new(resource->id, w2, h2, pixels);
+            if (scaled == NULL) {
+                free(pixels);
+                qwi_map_cleanup(next, map, map_count);
+                return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                                 "out of memory allocating the scaled resource record");
+            }
+            map[map_count].source = resource;
+            map[map_count].created = scaled;
+            map_count++;
+        }
+        qwi__resource_ref(scaled);
+        placed = &next->placements[next->placement_count++];
+        memset(placed, 0, sizeof(*placed));
+        qwi__copy_cstr(placed->id, sizeof(placed->id), old->id);
+        placed->order = old->order;
+        placed->resource = scaled;
+
+        nx = ((uint64_t)old->x * num + den / 2u) / den;
+        ny = ((uint64_t)old->y * num + den / 2u) / den;
+        if (nx + (uint64_t)scaled->width > new_width) {
+            nx = new_width - (uint64_t)scaled->width;
+        }
+        if (ny + (uint64_t)scaled->height > new_height) {
+            ny = new_height - (uint64_t)scaled->height;
+        }
+        placed->x = (int64_t)nx;
+        placed->y = (int64_t)ny;
+    }
+
+    status = qwi_commit_edit(object, next);
+    qwi_map_cleanup(NULL, map, map_count);
+    return status;
 }

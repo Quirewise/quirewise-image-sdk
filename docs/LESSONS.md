@@ -1,7 +1,7 @@
 # English lessons: the Quirewise Image SDK from Dart
 
-Five short, runnable Dart programs in [`examples/dart/lessons/`](../examples/dart/lessons/)
-teach the product from loading to error handling, plus a pure-Dart CLI editor
+Six short, runnable Dart programs in [`examples/dart/lessons/`](../examples/dart/lessons/)
+teach the product from loading through the M3 JPEG/transform slice, plus a pure-Dart CLI editor
 in [`examples/dart/bin/qwi_editor.dart`](../examples/dart/bin/qwi_editor.dart).
 They are ordinary Dart (no Flutter) and talk to the real native shared library
 through the `quirewise_image` FFI package — there are no mocks.
@@ -27,7 +27,7 @@ through the `quirewise_image` FFI package — there are no mocks.
    export QWI_LIBRARY=/abs/path/to/libquirewise_image_sdk.so
    ```
 
-All five lessons print `PASS ...` lines and end with `Lesson N OK: ...`. They
+All six lessons print `PASS ...` lines and end with `Lesson N OK: ...`. They
 use the public high-level API only: no pointer arithmetic, no FFI structs.
 
 ## Lesson 1 — load, verify, capabilities
@@ -38,7 +38,7 @@ dart run lessons/lesson_01_verify_runtime.dart --lib "$QWI_LIBRARY"
 
 Loads the explicit shared library and prints the path, identity
 (`quirewise_image_sdk`), ABI major (`1`), native release version, SHA-256 of
-the loaded file and the 12 capability ids. These values exist only because
+the loaded file and the 19 capability ids. These values exist only because
 `QuirewiseImageRuntime.load` already performed the loader protocol: resolve
 `qwi_abi_version` (must be 1), `qwi_abi_library_id` (must be the SDK identity),
 eagerly resolve all required symbols, and pass `qwi_abi_check` with Dart's own
@@ -108,9 +108,10 @@ What to notice:
 * The encoded PNG is 8-bit RGBA (IHDR colour type 6) and static (no `acTL`).
   Decoding it yields one flat instance and byte-identical pixels: the PNG
   output is lossless for the rendered bytes.
-* `encode(ImageOutput.jpeg)` would throw `ImageFailure.unsupported` with detail
-  `encode.jpeg.unsupported` — unsupported targets fail, they never drop alpha
-  or substitute PNG. (Lesson 5 shows this.)
+* This 2×2 canvas has alpha 0/64/128, so `encode(ImageOutput.jpeg)` fails with
+  `ImageFailure.fidelityLoss` and detail `encode.jpeg.alpha_not_opaque` —
+  alpha is never dropped or flattened and PNG is never substituted. Lesson 6
+  shows successful opaque JPEG export and the full lossy-round-trip facts.
 
 ## Lesson 5 — explicit errors, limits and closed handles
 
@@ -133,7 +134,8 @@ What to notice:
 * Native failures expose `code`, `operation` (`qwi_open_bytes`, …), `message`
   and machine `detail`: non-PNG bytes → `unsupported` / `png.signature`; empty
   undo → `state` / `undo.empty`; unknown instance → `notFound`; JPEG →
-  `unsupported` / `encode.jpeg.unsupported`.
+  `fidelityLoss` / `encode.jpeg.alpha_not_opaque`; an opaque 1×1 canvas
+  encodes to JPEG successfully (SOI present).
 * Closing a project is idempotent; using it afterwards throws
   `ImageFailure.closed`. A context with `QuirewiseImageLimits(maxDimension: 8)`
   rejects a 9×1 raster with `tooLarge` / `limit.dimension` while an 8×1 raster
@@ -141,6 +143,40 @@ What to notice:
 * `ImageFailure` has the public contract's first eleven values in the same
   order, plus `invalidArgument`, `memory`, `state`, `notFound` for native C
   statuses the contract does not name.
+
+## Lesson 6 — M3: JPEG, transforms and explicit diagnostics
+
+```bash
+dart run lessons/lesson_06_jpeg_and_transforms.dart --lib "$QWI_LIBRARY"
+```
+
+Starts from a 2×1 opaque red `fromRgba` canvas and walks the M3 slice:
+
+* `diagnostics()` reports `source == ImageSource.rgba8`, `opaque == true`,
+  `lossySource == false`, no EXIF orientation and no discarded metadata.
+* `rotate(quarterTurns: 1)` turns 2×1 into 1×2 (dimensions swap on 90° CW);
+  `scale(numerator: 2, denominator: 1)` turns it into 2×4 with replicated
+  opaque red pixels; `crop(x: 0, y: 0, width: 1, height: 2)` keeps the
+  top-left 1×2 region. All are atomic, undoable whole-canvas edits.
+* Because every rendered alpha is 255, `encode(ImageOutput.jpeg)` succeeds and
+  produces a deterministic JFIF JPEG (SOI…EOI). `encodeDiagnostics(jpeg)`
+  reports lossy, requires-opaque, metadata-free and orientation-ignored;
+  `encodeDiagnostics(png)` reports lossless and alpha-tolerant.
+* Reopening the exported JPEG through `openBytes` gives a 2×4 canvas with
+  `source == ImageSource.jpeg`, `lossySource == true`, `opaque == true`, no
+  EXIF orientation, no metadata-discarded flag, and pixels near red but not
+  byte-exact (JPEG is lossy at Image's built-in quality).
+* A separate 1×1 canvas with alpha 0 reports `opaque == false`; JPEG export is
+  refused with `ImageFailure.fidelityLoss` and detail
+  `encode.jpeg.alpha_not_opaque`. The message names the pixel and states alpha
+  is never dropped; PNG export of the same snapshot still works.
+
+Not shown by an in-memory lesson (covered in `jpeg_test.dart` and
+`transform_test.dart`): imported JPEGs with EXIF Orientation (raw value and
+presence reported, never applied), XMP/progressive fixtures, malformed/
+truncated/unsupported JPEG rejections, crop clipping/sharing and empty
+canvases, shared-placement rotation, rational 3/2 scaling and clamping,
+extreme-ratio overflow safety, limits and IR round-trips after transforms.
 
 ## CLI editor walkthrough
 
@@ -150,8 +186,9 @@ From `examples/dart/` (after `dart pub get`):
 # 1. Identity and capabilities
 dart run bin/qwi_editor.dart --lib "$QWI_LIBRARY" capabilities
 
-# 2. Open a project or PNG; content is detected from the bytes (PNG signature,
-#    QWIR "qwir" text, otherwise QWB binary).  Prints instances and canvas size.
+# 2. Open a project or PNG/JPEG; content is detected from the bytes (PNG
+#    signature, JPEG SOI, QWIR "qwir" text, otherwise QWB binary).  Prints
+#    instances and canvas size.
 dart run bin/qwi_editor.dart --lib "$QWI_LIBRARY" inspect ../../tests/fixtures/host-32x16.qwir
 
 # 3. Edit a transparent PNG: duplicate "first" to its right, grayscale only
@@ -164,6 +201,14 @@ dart run bin/qwi_editor.dart --lib "$QWI_LIBRARY" \
 
 # 4. Run the full shared-image acceptance flow, writing the artifacts.
 dart run bin/qwi_editor.dart --lib "$QWI_LIBRARY" demo --out-dir out/demo
+
+# 5. M3: transform the opaque host IR (rotate 90 CW -> 16x32, scale 2x ->
+#    32x64), write PNG + JPEG + QWIR, then inspect a JPEG fixture.
+dart run bin/qwi_editor.dart --lib "$QWI_LIBRARY" \
+  edit ../../tests/fixtures/host-32x16.qwir --rotate 1 --scale 2/1 \
+  --out out/rotated-scaled.png --jpeg-out out/rotated-scaled.jpg \
+  --ir out/rotated-scaled.qwir
+dart run bin/qwi_editor.dart --lib "$QWI_LIBRARY" inspect ../../tests/fixtures/jpeg-rgb-4x3.jpg
 ```
 
 `demo` writes `original-2x1.png`, `edited-2x1.png`, `edited.qwir`,

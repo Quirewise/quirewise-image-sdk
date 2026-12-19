@@ -3,7 +3,7 @@ description: >-
   Dart FFI binding and high-level value API for the Quirewise Image SDK native
   library (ABI 1): RGBA8, static 8-bit PNG, QWIR/QWB projects, immutable
   snapshots, duplicate, grayscale, undo, render and lossless PNG encode.
-version: 0.1.0
+version: 0.2.0
 publish_to: none
 
 environment:

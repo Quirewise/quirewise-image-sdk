@@ -22,13 +22,14 @@ semantics.
 7. [Ownership, handle lifetime and thread model](#7-ownership-handle-lifetime-and-thread-model)
 8. [Structure layout (64-bit)](#8-structure-layout-64-bit)
 9. [Error detail tokens](#9-error-detail-tokens)
+10. [M3 additions: transforms, JPEG and diagnostics](#10-m3-additions-transforms-jpeg-and-diagnostics)
 
 ## 1. Loading, identity, ABI and capabilities
 
 ```c
 unsigned int qwi_abi_version(void);        /* returns 1 */
 const char  *qwi_abi_library_id(void);     /* returns "quirewise_image_sdk" */
-const char  *qwi_version_string(void);     /* e.g. "0.1.0" */
+const char  *qwi_version_string(void);     /* e.g. "0.2.0" */
 QwiStatus qwi_abi_check(const QwiAbiCheck *expected, QwiAbiInfo *out_info);
 const QwiCapability *qwi_capabilities(void);
 ```
@@ -76,11 +77,14 @@ const QwiCapability *qwi_capabilities(void);
 ```
 
 A static, NULL-terminated array (sentinel `{NULL, NULL}`) of capabilities this
-build implements and its tests exercise; do not free. ABI 1 publishes 12 ids:
+build implements and its tests exercise; do not free. Product 0.2.0 (ABI 1)
+publishes 19 ids:
 `open.rgba8`, `open.png.static8`, `open.ir.text`, `open.ir.binary`,
 `snapshot.immutable`, `edit.duplicate`, `edit.grayscale`, `edit.undo`,
-`render.rgba8`, `encode.png`, `save.ir.text`, `save.ir.binary`. Absence means
-"not supported in ABI 1". See [CAPABILITIES.md](CAPABILITIES.md).
+`render.rgba8`, `encode.png`, `save.ir.text`, `save.ir.binary`, then (0.2.0):
+`open.jpeg`, `encode.jpeg`, `edit.crop`, `edit.rotate`, `edit.scale`,
+`diagnostics.source`, `diagnostics.encode`. Absence means "not supported in
+ABI 1". See [CAPABILITIES.md](CAPABILITIES.md).
 
 ## 2. Statuses, categories and structured errors
 
@@ -102,18 +106,20 @@ positive, values frozen for ABI 1; new codes may be appended):
 | 10 | `QWI_E_STATE` | operation not valid in the current state (`undo.empty`) |
 | 11 | `QWI_E_NOT_FOUND` | unknown instance id |
 | 12 | `QWI_E_OUT_OF_RANGE` | numeric argument outside its valid domain |
+| 13 | `QWI_E_FIDELITY` | appended in 0.2.0: a lossy/limiting target cannot preserve the data (JPEG export of non-opaque pixels); nothing written |
 
 `QwiErrorCategory` is a coarse stable family. Values 1–11 match the Dart
 binding's `ImageFailure` names; 12–15 cover additional C situations:
 `none=0`, `incompatible_library=1`, `malformed=2`, `unsupported=3`,
 `out_of_range=4`, `too_large=5`, `cancelled=6` (reserved), `closed=7`,
-`missing_dialect=8`, `fidelity_loss=9` (reserved), `io=10` (reserved: the
+`missing_dialect=8`, `fidelity_loss=9` (produced since 0.2.0 for
+`QWI_E_FIDELITY`; reserved in M2), `io=10` (reserved: the
 in-memory API performs no file I/O), `internal=11`, `invalid_argument=12`,
 `memory=13`, `state=14`, `not_found=15`.
 
 Stable names: `qwi_status_name(QwiStatus)` → `ok`, `invalid_argument`,
 `library`, `abi`, `corrupt`, `unsupported`, `limit`, `nomem`, `closed`,
-`internal`, `state`, `not_found`, `out_of_range` (else `unknown`);
+`internal`, `state`, `not_found`, `out_of_range`, `fidelity` (else `unknown`);
 `qwi_error_category_name(QwiErrorCategory)` → `none`, `incompatible_library`,
 `malformed`, `unsupported`, `out_of_range`, `too_large`, `cancelled`, `closed`,
 `missing_dialect`, `fidelity_loss`, `io`, `internal`, `invalid_argument`,
@@ -216,8 +222,9 @@ alpha; decoder alpha preserved exactly; RGB under A=0 is not premultiplied).
 The project is the same one-instance shape as `qwi_from_rgba`, with the canvas
 equal to the PNG dimensions.
 
-The PNG header is inspected before decoding. Rejections: non-PNG →
-`QWI_E_UNSUPPORTED` (`png.signature`); APNG `acTL` → `QWI_E_UNSUPPORTED`
+The PNG header is inspected before decoding. Rejections: input that is neither
+PNG nor JPEG → `QWI_E_UNSUPPORTED` (`png.signature`, token kept from M2);
+APNG `acTL` → `QWI_E_UNSUPPORTED`
 (`png.animated`); frame count != 1 → `QWI_E_UNSUPPORTED` (`png.multi_frame`);
 bit depth != 8 → `QWI_E_UNSUPPORTED` (`png.bit_depth`); unsupported colour type
 → `QWI_E_UNSUPPORTED` (`png.color_type`); zero dimensions / bad IHDR / invalid
@@ -227,6 +234,37 @@ chunks → `QWI_E_CORRUPT` (`png.truncated`); decoder format/decode failure →
 `QWI_E_LIMIT` (`input.too_large`); IHDR dimensions above `max_dimension` or
 pixels above `max_pixels` → `QWI_E_LIMIT` (`limit.dimension` / `limit.pixels`)
 before decoding. Empty input → `QWI_E_CORRUPT` (`input.empty`).
+
+### `qwi_open_bytes` on JPEG (M3)
+
+Input whose first two bytes are `FF D8` (JPEG SOI) is decoded as JPEG through
+Image's public pixels API (no extension/filename heuristics). The SDK first
+walks the marker stream itself up to SOS:
+
+* 8-bit sample precision only; SOF precision != 8 → `QWI_E_UNSUPPORTED`
+  (`jpeg.precision`).
+* SOF frame width/height are extracted and checked against `max_dimension` /
+  `max_pixels` before any decoder allocation → `QWI_E_LIMIT`
+  (`limit.dimension` / `limit.pixels`).
+* APP1 EXIF segments (`Exif\0\0`) are read for the IFD0 Orientation tag
+  (0x0112, SHORT): raw value 1..8 is reported by snapshot diagnostics; the
+  pixels are **never rotated** and the tag is never applied. Any APP1..APP15
+  or COM segment is flagged as discarded metadata; APP0 JFIF alone is not.
+* Truncated/short segments, missing SOF/SOS, zero frame dims, or a malformed
+  marker stream → `QWI_E_CORRUPT` (`jpeg.header`).
+
+Then Image decodes the pixels. RGB24 → RGBA8 with A=255; GRAY8 → RGB grey with
+A=255 (JPEG has no alpha; decoded pixels are always opaque). Expected decoder
+format is RGB24 or GRAY8 at the SOF dimensions; anything else is
+`QWI_E_INTERNAL` (`internal.invariant`). Decoder failures: format/decode/
+truncated entropy/scan-header errors → `QWI_E_CORRUPT` (`jpeg.decode`);
+unsupported variants → `QWI_E_UNSUPPORTED` (`jpeg.unsupported`); decoder
+resource limits → `QWI_E_LIMIT` (`jpeg.limit`); out of memory → `QWI_E_NOMEM`.
+The new project is the standard one-instance shape (`first` → `source` at
+0,0, canvas = JPEG dimensions) with provenance `QWI_SOURCE_JPEG`, the raw
+orientation value and the metadata-discarded flag. Progressive JPEG is
+accepted when the linked Image decoder decodes it. Empty/non-PNG/non-JPEG
+input is unchanged from M2 (`input.empty`, `png.signature`).
 
 ### `qwi_open_ir` (QWIR text / QWB binary)
 
@@ -325,7 +363,8 @@ QwiStatus qwi_undo(QwiProject *project);
 ```c
 typedef enum QwiBufferFormat {
     QWI_BUFFER_RGBA8 = 1, QWI_BUFFER_PNG = 2,
-    QWI_BUFFER_IR_TEXT = 3, QWI_BUFFER_IR_BINARY = 4
+    QWI_BUFFER_IR_TEXT = 3, QWI_BUFFER_IR_BINARY = 4,
+    QWI_BUFFER_JPEG = 5
 } QwiBufferFormat;
 typedef enum QwiOutputFormat { QWI_OUTPUT_PNG = 1, QWI_OUTPUT_JPEG = 2 } QwiOutputFormat;
 
@@ -349,12 +388,23 @@ void           qwi_buffer_release(QwiBuffer *buffer);
   pixels are `(0,0,0,0)`. Output buffer ownership passes to the caller. On
   failure `*out_buffer` is NULL.
 * `qwi_encode`: `QWI_OUTPUT_PNG` produces a static 8-bit RGBA PNG (colour type
-  6, straight alpha, lossless, no `acTL`) via Image's pixels API. Format
-  `QWI_BUFFER_PNG`; `info.width/height` = canvas size. `QWI_OUTPUT_JPEG`
-  returns `QWI_E_UNSUPPORTED` (`encode.jpeg.unsupported`); no format
-  substitution or alpha drop. Unknown target → `QWI_E_INVALID_ARGUMENT`
+  6, straight alpha, lossless, no `acTL`; only IHDR/IDAT/IEND chunks) via
+  Image's pixels API. Format `QWI_BUFFER_PNG`; `info.width/height` = canvas
+  size. `QWI_OUTPUT_JPEG` (M3): lossy JPEG encoded from RGB24 via Image's
+  encoder at its built-in quality/subsampling (no quality control in ABI 1).
+  The rendered canvas must be fully opaque: if any pixel has alpha != 255 the
+  call fails with `QWI_E_FIDELITY` (`fidelity_loss`, detail
+  `encode.jpeg.alpha_not_opaque`; the message names the first offending pixel
+  and its alpha) and `*out_buffer` stays NULL — alpha is never dropped,
+  flattened, premultiplied, and PNG is never substituted. On success format is
+  `QWI_BUFFER_JPEG`, `info.width/height` = canvas size, bytes start `FF D8`
+  and end `FF D9`; the encoder is deterministic for a snapshot, writes no
+  EXIF/ICC/XMP/COM metadata and no orientation (only JFIF APP0 plus coding
+  segments), and decoding is lossy. Unknown target → `QWI_E_INVALID_ARGUMENT`
   (`argument.enum`). Exceeding `max_encoded_bytes` or encoder limits →
-  `QWI_E_LIMIT` (`limit.encoded_bytes`). Format `QWI_BUFFER_IR_*` for save.
+  `QWI_E_LIMIT` (`limit.encoded_bytes`); an encoder without JPEG support →
+  `QWI_E_UNSUPPORTED` (`encode.unsupported`). Format `QWI_BUFFER_IR_*` for
+  save.
 * `qwi_save_ir`: self-contained QWIR text (`QWI_IR_TEXT`, UTF-8, not
   NUL-terminated, size exact) or QWB binary (`QWI_IR_BINARY`), using module
   `image` and the `org.quirewise.image` v1 types: one `Canvas`, one
@@ -419,6 +469,8 @@ are not supported by the Dart binding.
 | `QwiInstanceInfo` | 544 | 8 | struct_size 0, reserved 4, id 8 (256 bytes), resource 264 (256), x 520, y 528, order 536 |
 | `QwiBufferInfo` | 24 | 8 | struct_size 0, format 4, width 8, height 12, size 16 |
 | `QwiCapability` | 16 | 8 | id 0, summary 8 |
+| `QwiSnapshotDiagnostics` (0.2.0) | 16 | 4 | struct_size 0, flags 4, source_format 8, exif_orientation 12 |
+| `QwiEncodeDiagnostics` (0.2.0) | 16 | 4 | struct_size 0, format 4, flags 8, reserved 12 |
 
 Enums are C `int` (32-bit); pass/return them as `int32_t` in bindings. The
 Dart binding flattens `QwiAbiCheck.layout` into 14 consecutive `Uint32` fields
@@ -445,9 +497,131 @@ Stable machine tokens used by ABI 1 (`detail` in `QwiErrorInfo`):
   `ir.resource.property`, `ir.rgba.length`, `ir.placement.property`,
   `ir.placement.reference`, `ir.placement.out_of_bounds`, `ir.order.duplicate`,
   `ir.symbol.duplicate`, `ir.symbol.too_long`, `ir.encode`.
-* Encode/internal: `encode.unsupported`, `encode.jpeg.unsupported`,
-  `encode.png`, `memory.allocation`, `internal.state`, `internal.invariant`.
+* M3 JPEG: `jpeg.precision`, `jpeg.header`, `jpeg.decode`, `jpeg.limit`,
+  `jpeg.unsupported`, `encode.jpeg.alpha_not_opaque`.
+* M3 transforms: `crop.region`, `crop.out_of_bounds`, `rotate.quarters`,
+  `scale.ratio`, `limit.dimension`, `limit.pixels` (shared with M2).
+* Encode/internal: `encode.unsupported`, `encode.png`, `encode.jpeg` (only as
+  a message prefix; detail tokens above), `memory.allocation`,
+  `internal.state`, `internal.invariant`. (`encode.jpeg.unsupported` is no
+  longer produced in 0.2.0: JPEG encode is implemented with the opaque-only
+  rule.)
 
 Bindings should branch on `QwiStatus` (or `QwiErrorCategory`) and use `detail`
 and `message` for diagnostics. Messages are English and may add specifics; the
 tokens above are the stable part.
+
+## 10. M3 additions: transforms, JPEG and diagnostics
+
+All M3 additions keep ABI major 1: the five symbols below are appended to the
+export list (34 total), `QWI_E_FIDELITY = 13` and `QWI_BUFFER_JPEG = 5` are
+appended, and the two diagnostics structures are new. No existing signature,
+structure size/field or numeric value changes. Declarations and full
+semantics are in the header (`native/include/quirewise/image_sdk/qwi.h`); this
+section is the reference summary. Capability/rejection matrix:
+[CAPABILITIES.md](CAPABILITIES.md).
+
+### 10.1 Canvas transforms
+
+```c
+QwiStatus qwi_crop(QwiProject *project, int64_t x, int64_t y, uint32_t width, uint32_t height);
+QwiStatus qwi_rotate(QwiProject *project, uint32_t quarter_turns);
+QwiStatus qwi_scale(QwiProject *project, uint32_t numerator, uint32_t denominator);
+```
+
+Each transform operates on the project's whole current state (canvas + all
+placements/resources), is atomic, and on success publishes a new immutable
+state and records the previous state in the undo history (shared with
+duplicate/grayscale; bounded by `max_undo_depth`). On failure the project,
+history and all snapshots are unchanged, nothing is published. Every table
+below describes the new state given the old canvas `W×H` and an old placement
+`(px,py)` bound to resource `w×h`. Orders and instance ids are always kept.
+
+| Transform | Validation | New canvas | Placement / resource semantics |
+|---|---|---|---|
+| `qwi_crop(x,y,w,h)` | negative origin or `w==0`/`h==0` → `QWI_E_OUT_OF_RANGE` (`crop.region`); `x+w > W` or `y+h > H` (or coordinates outside int64) → `QWI_E_OUT_OF_RANGE` (`crop.out_of_bounds`); never clamped | `w×h`; origin = old `(x,y)` | Rect intersection `[ix0,ix1)×[iy0,iy1)` in old canvas coords. Empty → placement dropped. Whole resource inside → same resource object, new origin `(ix0-x, iy0-y)`. Partial → new resource with the sub-rectangle `[ix0-px, ix1-px)×[iy0-py, iy1-py)` of the old resource; origin `(ix0-x, iy0-y)`. Placements sharing one old resource with the same sub-rectangle share one new resource. Derived resource id `<old>-crop-<left>-<top>-<width>-<height>` (truncated to fit 255 bytes, then made unique against all new-state ids). Uncovered pixels transparent black; zero instances is valid and IR-round-trips. |
+| `qwi_rotate(q)` | `q` not in {1,2,3} → `QWI_E_OUT_OF_RANGE` (`rotate.quarters`) | `q==2` → `W×H`; `q∈{1,3}` → `H×W` | Clockwise `q×90°`. Resource `w×h` → `(q==2 ? w×h : h×w)`, same resource id. New origin: q=1 `(H-py-h, px)`; q=2 `(W-px-w, H-py-h)`; q=3 `(py, W-px-w)`. Pixel mapping for new local `(nx,ny)` from old local `(lx,ly)`: q=1 `(lx=h-1-nx, ly=ny)`; q=2 `(lx=w-1-nx, ly=h-1-ny)`; q=3 `(lx=w-1-ny, ly=nx)` — every R,G,B,A byte moves exactly. Sharing/distinct bindings by old resource identity are preserved (one rotated resource per old object, same id). |
+| `qwi_scale(num,den)` | `num==0` or `den==0` → `QWI_E_OUT_OF_RANGE` (`scale.ratio`); derived dims above `max_dimension` → `QWI_E_LIMIT` (`limit.dimension`); derived canvas pixels above `max_pixels` → `QWI_E_LIMIT` (`limit.pixels`); checked on 64-bit values before any allocation | `W'=scaled(W)`, `H'=scaled(H)` with `scaled(v)=max(1, floor((v*num + floor(den/2))/den))` | Resource `w'×h' = scaled(w)×scaled(h)`, same resource id. Sampling: destination index `d` reads source `min(v-1, floor(((2d+1)*den)/(2*num)))` on each axis (nearest neighbour at the destination pixel centre; integer 2× replicates each pixel as 2×2; 1/2 of 4 samples indices 1,3; 1/4 of 16 samples 2,6,10,14). Placement origin `(px' = floor((px*num+den/2)/den), py' likewise)`; if `px'+w' > W'` clamp to `W'-w'`, same downward (safe because `w'≤W'`, `h'≤H'`). One scaled resource per old resource object, sharing preserved. |
+
+Composition: transforms can be mixed with duplicate/grayscale in any order;
+`qwi_undo` unwinds one successful edit per call. Save/reopen in either IR
+encoding preserves instances, resources, positions, orders and pixels after
+any transform sequence. Cropping to a canvas that exposes uncovered pixels or
+has zero instances still succeeds (opaque diagnostics false; PNG works; JPEG
+export fails with `encode.jpeg.alpha_not_opaque`).
+
+### 10.2 Diagnostics
+
+```c
+typedef enum QwiSourceFormat {
+    QWI_SOURCE_RGBA8 = 1, QWI_SOURCE_PNG = 2, QWI_SOURCE_JPEG = 3,
+    QWI_SOURCE_IR_TEXT = 4, QWI_SOURCE_IR_BINARY = 5
+} QwiSourceFormat;
+
+#define QWI_SNAPSHOT_INFO_LOSSY_SOURCE      (1u << 0)
+#define QWI_SNAPSHOT_INFO_EXIF_ORIENTATION  (1u << 1)
+#define QWI_SNAPSHOT_INFO_METADATA_DISCARDED (1u << 2)
+#define QWI_SNAPSHOT_INFO_OPAQUE            (1u << 3)
+typedef struct QwiSnapshotDiagnostics {
+    uint32_t struct_size; uint32_t flags; uint32_t source_format; uint32_t exif_orientation;
+} QwiSnapshotDiagnostics;
+QwiStatus qwi_snapshot_diagnostics(const QwiSnapshot *snapshot, QwiSnapshotDiagnostics *out_info);
+
+#define QWI_ENCODE_INFO_LOSSY             (1u << 0)
+#define QWI_ENCODE_INFO_REQUIRES_OPAQUE   (1u << 1)
+#define QWI_ENCODE_INFO_METADATA_FREE     (1u << 2)
+#define QWI_ENCODE_INFO_ORIENTATION_IGNORED (1u << 3)
+typedef struct QwiEncodeDiagnostics {
+    uint32_t struct_size; uint32_t format; uint32_t flags; uint32_t reserved;
+} QwiEncodeDiagnostics;
+QwiStatus qwi_encode_diagnostics(QwiOutputFormat target, QwiEncodeDiagnostics *out_info);
+```
+
+`qwi_snapshot_diagnostics` zeroes `*out_info`, fills `struct_size = 16`,
+`source_format` (how the state was opened/created), `exif_orientation` (raw
+EXIF Orientation tag 0..8; 0 absent/unreadable) and `flags`:
+`LOSSY_SOURCE` when provenance is JPEG; `EXIF_ORIENTATION` when the raw tag is
+2..8 (it is never applied); `METADATA_DISCARDED` when a JPEG input carried
+APP1..APP15 or COM segments; `OPAQUE` when every pixel of the **current**
+rendered canvas has alpha 255 (uncovered canvas pixels count as alpha 0, so a
+gapped or zero-instance canvas is not opaque, even if the source was opaque).
+Provenance travels with the state through edits/undo/transforms; it is not
+serialised into QWIR/QWB, so reopening reports `IR_TEXT`/`IR_BINARY` and a
+lossy source flag is not retained across IR. Errors: NULL snapshot/out_info →
+`QWI_E_INVALID_ARGUMENT` (`argument.null`); released snapshot →
+`QWI_E_CLOSED`; OOM allocating the opacity-check buffer → `QWI_E_NOMEM`.
+Repeated calls on an immutable snapshot agree. Never modifies the snapshot.
+
+`qwi_encode_diagnostics` is stateless. `target` PNG → `format=PNG`,
+`flags = METADATA_FREE | ORIENTATION_IGNORED`; JPEG → `format=JPEG`,
+`flags = LOSSY | REQUIRES_OPAQUE | METADATA_FREE | ORIENTATION_IGNORED`;
+unknown target → `QWI_E_INVALID_ARGUMENT` (`argument.enum`), `*out_info`
+zeroed; NULL `out_info` → `QWI_E_INVALID_ARGUMENT` (`argument.null`).
+`METADATA_FREE`: PNG writes only IHDR/IDAT/IEND; JPEG writes JFIF APP0 plus
+frame/coding segments and no EXIF/ICC/XMP/COM. `ORIENTATION_IGNORED`: EXIF
+orientation is neither applied to pixels nor written to output.
+`REQUIRES_OPAQUE`: the encode precondition is exactly the snapshot's `OPAQUE`
+flag; a false value leads to `QWI_E_FIDELITY` (`encode.jpeg.alpha_not_opaque`)
+from `qwi_encode(QWI_OUTPUT_JPEG)`.
+
+### 10.3 Error semantics summary for M3
+
+| Call / condition | Status | Category | Detail |
+|---|---|---|---|
+| `qwi_encode(JPEG)` on canvas with any alpha != 255 | `QWI_E_FIDELITY` | `fidelity_loss` | `encode.jpeg.alpha_not_opaque` |
+| JPEG SOF precision != 8 | `QWI_E_UNSUPPORTED` | `unsupported` | `jpeg.precision` |
+| JPEG truncated/invalid marker stream/missing SOF/SOS/zero dims | `QWI_E_CORRUPT` | `malformed` | `jpeg.header` |
+| JPEG decoder rejects data (incl. truncated scan/EOI) | `QWI_E_CORRUPT` | `malformed` | `jpeg.decode` |
+| JPEG decoder reports unsupported variant | `QWI_E_UNSUPPORTED` | `unsupported` | `jpeg.unsupported` |
+| JPEG decoder resource limit | `QWI_E_LIMIT` | `too_large` | `jpeg.limit` |
+| JPEG SOF dims/pixels above context limits | `QWI_E_LIMIT` | `too_large` | `limit.dimension` / `limit.pixels` |
+| `qwi_crop` negative origin or zero size | `QWI_E_OUT_OF_RANGE` | `out_of_range` | `crop.region` |
+| `qwi_crop` rectangle outside canvas | `QWI_E_OUT_OF_RANGE` | `out_of_range` | `crop.out_of_bounds` |
+| `qwi_rotate` q not 1/2/3 (including 0) | `QWI_E_OUT_OF_RANGE` | `out_of_range` | `rotate.quarters` |
+| `qwi_scale` zero numerator/denominator | `QWI_E_OUT_OF_RANGE` | `out_of_range` | `scale.ratio` |
+| `qwi_scale` derived dims/pixels above limits | `QWI_E_LIMIT` | `too_large` | `limit.dimension` / `limit.pixels` |
+| OOM in any transform / JPEG path | `QWI_E_NOMEM` | `memory` | `memory.allocation` |
+| Released handle / wrong kind | `QWI_E_CLOSED` | `closed` | `closed.handle` |
+
+All failures clear output handles/pointers, leave the project, undo history
+and existing snapshots unchanged, and are readable through `qwi_error_get()`.

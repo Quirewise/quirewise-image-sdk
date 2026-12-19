@@ -153,6 +153,47 @@ int main()
     qwi_snapshot_release(reopened_snapshot);
     qwi_project_release(reopened);
     qwi_snapshot_release(undone);
+
+    // M3: diagnostics, rotate/scale and opaque-only JPEG export round trip.
+    {
+        QwiSnapshotDiagnostics info{};
+        QwiEncodeDiagnostics enc{};
+        QwiSnapshot* transformed = nullptr;
+        QwiBuffer* jpeg = nullptr;
+
+        CHECK(qwi_snapshot_diagnostics(shared, &info) == QWI_OK);
+        CHECK(info.source_format == static_cast<std::uint32_t>(QWI_SOURCE_RGBA8));
+        CHECK((info.flags & QWI_SNAPSHOT_INFO_OPAQUE) != 0u);
+        CHECK(qwi_encode_diagnostics(QWI_OUTPUT_JPEG, &enc) == QWI_OK);
+        CHECK((enc.flags & QWI_ENCODE_INFO_LOSSY) != 0u);
+        CHECK(qwi_rotate(project, 1u) == QWI_OK);
+        CHECK(qwi_scale(project, 2u, 1u) == QWI_OK);
+        CHECK(qwi_snapshot(project, &transformed) == QWI_OK && transformed != nullptr);
+        CHECK(qwi_encode(transformed, QWI_OUTPUT_JPEG, &jpeg) == QWI_OK && jpeg != nullptr);
+        if (jpeg != nullptr) {
+            std::size_t jpeg_size = 0u;
+            const std::uint8_t* bytes = qwi_buffer_data(jpeg, &jpeg_size);
+            CHECK(bytes != nullptr && jpeg_size > 100u);
+            QwiProject* jp = nullptr;
+            CHECK(qwi_open_bytes(context, bytes, jpeg_size, &jp) == QWI_OK);
+            if (jp != nullptr) {
+                QwiSnapshot* js = nullptr;
+                CHECK(qwi_snapshot(jp, &js) == QWI_OK);
+                CHECK(qwi_snapshot_diagnostics(js, &info) == QWI_OK);
+                CHECK(info.source_format == static_cast<std::uint32_t>(QWI_SOURCE_JPEG));
+                CHECK((info.flags & QWI_SNAPSHOT_INFO_OPAQUE) != 0u);
+                CHECK(qwi_snapshot_diagnostics(shared, &info) == QWI_OK);
+                CHECK(info.source_format == static_cast<std::uint32_t>(QWI_SOURCE_RGBA8));
+                qwi_snapshot_release(js);
+                qwi_project_release(jp);
+            }
+            qwi_buffer_release(jpeg);
+        }
+        qwi_snapshot_release(transformed);
+        CHECK(qwi_undo(project) == QWI_OK);
+        CHECK(qwi_undo(project) == QWI_OK);
+    }
+
     qwi_snapshot_release(edited);
     qwi_snapshot_release(shared);
     qwi_project_release(project);

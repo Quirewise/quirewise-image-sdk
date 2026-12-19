@@ -2,13 +2,17 @@
 
 Standalone image product for Quirewise: a native **C11 library** (independent
 **ABI major 1**) and a **Dart FFI** package with a high-level value API and a
-pure-Dart command-line editor. It implements the M2 minimal closed loop:
-straight RGBA8 in memory, static 8-bit PNG open, self-contained QWIR text /
+pure-Dart command-line editor. It implements the M2 minimal closed loop
+(straight RGBA8 in memory, static 8-bit PNG open, self-contained QWIR text /
 QWB binary projects, immutable snapshots, duplicate, grayscale, undo, render
-and lossless PNG encode.
+and lossless PNG encode) plus the **M3 slice** on the same ABI major: JPEG
+import/export (explicit opaque-only rule), right-angle rotation, cropping,
+rational nearest-neighbour scaling, and loss/metadata/orientation/opacity
+diagnostics.
 
-Version **0.1.0** (M2 candidate). Not a published release: local repositories
-only. Licensed MIT (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
+Version **0.2.0** (M3 slice; ABI 1; M2 results preserved). Not a published
+release: local repositories only. Licensed MIT (see [LICENSE](LICENSE) and
+[NOTICE](NOTICE)).
 
 | Artifact | Where |
 |---|---|
@@ -20,7 +24,7 @@ only. Licensed MIT (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
 | C tests, fixtures, external C/C++ consumer, scripts | [`tests/`](tests/) |
 | English documentation | [`docs/`](docs/) |
 
-## Capabilities (ABI 1, M2)
+## Capabilities (ABI 1, product 0.2.0, M3 slice)
 
 Only features that are implemented **and exercised by the test suite** are
 published by `qwi_capabilities()` or listed here. The full matrix, limits and
@@ -29,7 +33,7 @@ out-of-scope list are in [docs/CAPABILITIES.md](docs/CAPABILITIES.md).
 | Capability id | Supported in ABI 1 |
 |---|---|
 | `open.rgba8` | `qwi_from_rgba`: tightly packed, top-down, straight RGBA8 input (alpha copied verbatim, never premultiplied) |
-| `open.png.static8` | One static 8-bit PNG, colour types 0/2/3/4/6, expanded to straight RGBA8; APNG/`acTL`/multi-frame, 16-bit and other bit depths, and non-PNG are rejected |
+| `open.png.static8` | One static 8-bit PNG, colour types 0/2/3/4/6, expanded to straight RGBA8; APNG/`acTL`/multi-frame, 16-bit and other bit depths, and non-PNG/non-JPEG input are rejected |
 | `open.ir.text`, `open.ir.binary` | QWIR text / QWB binary projects using the `org.quirewise.image` v1 dialect |
 | `snapshot.immutable` | Snapshots are immutable views; later edits/undo/project close never change them |
 | `edit.duplicate` | Duplicate a placement bound to the **same** resource object; canvas grows right/down when needed |
@@ -38,21 +42,30 @@ out-of-scope list are in [docs/CAPABILITIES.md](docs/CAPABILITIES.md).
 | `render.rgba8` | Tight, top-down, straight RGBA8 with no row padding; later placements overwrite earlier pixels byte-for-byte; uncovered pixels are `(0,0,0,0)` |
 | `encode.png` | Static 8-bit RGBA PNG, lossless (decoding it yields the identical rendered bytes) |
 | `save.ir.text`, `save.ir.binary` | Self-contained QWIR text / QWB binary preserving instance ids, resource ids, sharing, distinct bindings, coordinates, order and pixels |
+| `open.jpeg` | JPEG import through Image's pixels API: RGB24/grey → opaque straight RGBA8 (A=255); **EXIF orientation is never applied** and metadata is discarded; 8-bit precision; malformed/truncated/unsupported JPEGs rejected |
+| `encode.jpeg` | Lossy JPEG export (Image's built-in quality, no quality control): allowed only when every rendered pixel has alpha 255; any alpha != 255 fails with `QWI_E_FIDELITY` (`fidelity_loss`, detail `encode.jpeg.alpha_not_opaque`) and nothing is written; no alpha drop/flatten/premultiply, no metadata or EXIF orientation written; deterministic for one snapshot |
+| `edit.crop` | Whole-canvas integer crop: inside placements kept (same resource), outside dropped, straddling placements clipped into new sub-rectangle resources (identical clips share one new resource); derived ids; empty canvases allowed; `crop.region` / `crop.out_of_bounds`, never clamped |
+| `edit.rotate` | Whole-canvas clockwise rotation by 90/180/270 (1–3 quarter-turns): dimensions swap for 90/270, every RGBA byte moves exactly, resources keep ids so sharing/distinct bindings persist; other values → `rotate.quarters` |
+| `edit.scale` | Whole-canvas rational scale `num/den` with exact nearest-neighbour centre sampling and round-half-up dimensions (≥1), placement origins mapped and clamped right/down only; zero ratio → `scale.ratio`; derived limits → `limit.dimension` / `limit.pixels` before allocation; resources keep ids/sharing |
+| `diagnostics.source` | `qwi_snapshot_diagnostics`: provenance (`rgba8`/`png`/`jpeg`/`ir_text`/`ir_binary`), lossy source, raw EXIF orientation + present flag (never applied), metadata discarded, current canvas fully opaque |
+| `diagnostics.encode` | `qwi_encode_diagnostics`: per target lossy / requires opaque / metadata-free / orientation ignored |
 
 Explicitly **not** in ABI 1 (rejected with a stable diagnostic, never silently
-substituted): JPEG encode (including any transparency-dropping path), PNG
-animation / multi-frame decode, 16-bit or other non-8-bit PNG, scaling,
-cropping, rotation, colour management, blending, asynchronous cancellation,
-caller-supplied allocators and a worker-isolate execution policy. See
-[docs/CAPABILITIES.md](docs/CAPABILITIES.md).
+substituted): JPEG export of non-opaque canvases, JPEG precision other than
+8-bit, PNG animation / multi-frame decode, 16-bit or other non-8-bit PNG,
+per-instance transforms, flipping, arbitrary-angle rotation, resampling
+filters/anti-aliasing, blending, colour management or metadata preservation,
+cancellation, caller-supplied allocators and a worker-isolate execution
+policy. See [docs/CAPABILITIES.md](docs/CAPABILITIES.md).
 
 ## Dependency boundary
 
 The native library links only the **Image package** (`Quirewise::Image` and
 its optional dialect target `Quirewise::ImageIr`), **Pixel** (`Quirewise::Pixel`)
-and **IR** (`Quirewise::Ir`). PNG is reached through `Quirewise::Image`'s
-public pixels API (and therefore transitively through the standalone
-`Quirewise::Png`). **No PDF, PDF SDK or CLI target is linked or called**, and
+and **IR** (`Quirewise::Ir`). PNG **and JPEG** coding is reached through
+`Quirewise::Image`'s public pixels API (and therefore transitively through
+Image's PNG/JPEG dependencies; the SDK adds no direct dependency for M3).
+**No PDF, PDF SDK or CLI target is linked or called**, and
 no private Image/IR header is included. The exported shared library's
 `DT_NEEDED` list is `libquirewise_image.so`, `libquirewise_image_ir.so`,
 `libquirewise_ir.so`, `libc`, `ld-linux` (Pixel is in the direct link set but
@@ -115,7 +128,9 @@ Dart test setup are in [docs/BUILDING.md](docs/BUILDING.md).
 
 The public header is [`native/include/quirewise/image_sdk/qwi.h`](native/include/quirewise/image_sdk/qwi.h);
 the complete reference is [docs/API.md](docs/API.md). All public symbols use
-the `qwi_` prefix (29 exports in ABI 1). There is no global state other than a
+the `qwi_` prefix (34 exports in ABI 1; 29 from M2 plus `qwi_crop`,
+`qwi_rotate`, `qwi_scale`, `qwi_snapshot_diagnostics`,
+`qwi_encode_diagnostics`). There is no global state other than a
 per-thread error record; every handle belongs to one context.
 
 ```c
@@ -174,6 +189,19 @@ Key semantics, all specified in the header and [docs/API.md](docs/API.md):
 * **Errors do not fall back.** `qwi_abi_check` verifies library identity, ABI
   major and every public structure size/alignment; mismatches are explicit
   failures. No alternate library, ABI or format is tried.
+* **Transforms are whole-canvas atomic edits.** `qwi_crop`, `qwi_rotate` and
+  `qwi_scale` publish a new immutable state (undoable, composing with
+  duplicate/grayscale); failures leave the project, undo history and all
+  snapshots unchanged. Crop may drop placements or rebind clipped ones to new
+  sub-rectangle resources; rotate/scale keep resource ids and sharing. See the
+  exact coordinate/edge/sampling/overflow rules in
+  [docs/API.md](docs/API.md#m3-additions-transforms-jpeg-and-diagnostics).
+* **JPEG is explicit about loss and alpha.** Imported JPEG pixels are opaque
+  (A=255), stored in their original top-down orientation (EXIF orientation is
+  reported, never applied) and lose metadata. JPEG export accepts only fully
+  opaque canvases; otherwise `QWI_E_FIDELITY` (`fidelity_loss`) is returned
+  and nothing is encoded. `qwi_snapshot_diagnostics` and
+  `qwi_encode_diagnostics` report these facts.
 
 ## Dart package
 
@@ -236,13 +264,18 @@ dart run lessons/lesson_02_edit_shared_image.dart --lib /path/to/libquirewise_im
 
 ## Tests
 
-* **Native C tests** (`tests/native/`, built by CMake, run with CTest): five
+* **Native C tests** (`tests/native/`, built by CMake, run with CTest): seven
   executables covering ABI identity/layout (including wrong ABI, wrong
   identity and each public size/alignment), context options and lifetime/
   closed-handle rules, PNG acceptance/rejections and straight alpha, editing
   and sharing (a native mirror of `verifySharedImage`), and QWIR/QWB
   save/reopen/determinism/further-edit plus the hand-written host fixture and
-  malformed/unknown-dialect cases. `qwi_context_release` frees live handles;
+  malformed/unknown-dialect cases; plus `qwi_jpeg_test` (JPEG import/export,
+  opaque-only `fidelity_loss`, EXIF/XMP/progressive fixtures, malformed/
+  truncated/unsupported cases, limits, metadata-free output, diagnostics) and
+  `qwi_transform_test` (crop/rotate/scale exactness, clipping/sharing, empty
+  canvases and IR round-trip, extreme ratios, limits, atomic failures,
+  composed transforms). `qwi_context_release` frees live handles;
   the suite is also run under AddressSanitizer + UndefinedBehaviorSanitizer
   with leak detection (see [docs/VERIFICATION.md](docs/VERIFICATION.md)).
 * **External consumers** (`tests/external_consumer/`): standalone C11 and
@@ -254,7 +287,10 @@ dart run lessons/lesson_02_edit_shared_image.dart --lib /path/to/libquirewise_im
   committed fakes and a real non-SDK library), `verifySharedImage` from the
   public Dart contract, I01 host text/binary fixture vs SDK creation, I03
   save/reopen with both encodings and continued editing, deterministic
-  re-save, PNG transparency/rejections, limits and closed-handle behaviour.
+  re-save, PNG transparency/rejections, JPEG import/export + opaque-only
+  `fidelityLoss`, `SnapshotDiagnostics`/`EncodeDiagnostics`, crop/rotate/scale
+  exactness, sharing, limits, atomic failures and composition, and closed
+  handle behaviour.
   Tests fail loudly when `QWI_LIBRARY` and the rejection-library variables are
   not provided; nothing is simulated or skipped.
 
@@ -262,8 +298,9 @@ Tested configuration, exact commands and results (toolchain, platform, native
 library SHA-256, test counts) are recorded in
 [docs/VERIFICATION.md](docs/VERIFICATION.md). In short: Linux x86_64 (WSL2
 Ubuntu), GCC 13.3.0, CMake 3.28.3, Dart 3.11.5 `linux_x64`; static and shared
-native builds pass 5/5 CTest, both external consumers pass, and the Dart suite
-passes 32 tests against the shared library. Windows/MinGW and other compilers
+native builds pass 7/7 CTest (static, shared and ASan/UBSan/LSan), both
+external consumers pass, and the Dart suite passes 56 tests against the
+shared library. Windows/MinGW and other compilers
 or architectures are **not verified** in this round; the code is portable C11
 with a Windows `.def` export list and CMake paths, but no Windows artifact was
 built or tested (see [docs/VERIFICATION.md](docs/VERIFICATION.md#unverified)).
@@ -302,5 +339,5 @@ links and depends on Quirewise IR and uses its QWIR/QWB codecs and the
 any rights to Quirewise IR or other upstream components, and redistribution or
 publication of binaries/packages built from this repository is **not cleared**
 while the Quirewise IR licence decision is pending. Treat this repository and
-its build products as an internal local M2 candidate only. See
+its build products as an internal local candidate only. See
 [NOTICE](NOTICE) and [docs/THIRD-PARTY.md](docs/THIRD-PARTY.md).
