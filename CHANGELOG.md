@@ -4,7 +4,7 @@ All notable changes to the Quirewise Image SDK product repository are
 recorded here. The native ABI major and the Dart package version are versioned
 separately from the Quirewise IR and Image libraries.
 
-## 0.2.0 — M3 slice (unreleased, internal local)
+## 0.2.0 — M3 slice (unreleased public candidate; Check-governed)
 
 ABI major stays **1**: new symbols, one appended status, one appended buffer
 format and two new structures; all 0.1.0 signatures, structure layouts and
@@ -102,10 +102,10 @@ Known limitations: JPEG encode uses Image's default lossy quality with no
 quality/metadata/orientation options; EXIF orientation is never applied;
 transforms are whole-canvas only (no per-instance transforms, flips,
 arbitrary-angle rotation, interpolation filters); Linux x86_64 only was built
-and tested. Quirewise IR still has no declared licence; product redistribution
-is not cleared while that is pending.
+and tested. Quirewise IR is MIT licensed; tagged releases still require the
+reviewed Check release gate.
 
-## 0.1.0 — M2 candidate (unreleased, internal local)
+## 0.1.0 — M2 candidate (unreleased; historical)
 
 Initial standalone product repository: native C11 library, Dart FFI package and
 pure-Dart CLI editor.
@@ -174,5 +174,5 @@ verification record.
 Known limitations: Linux x86_64 verified only (Windows/other targets not
 built or tested); no JPEG, animation, scaling, cropping, colour management,
 cancellation, custom allocators or worker-isolate execution in ABI 1.
-Quirewise IR has no declared licence; product redistribution is not cleared
-while that decision is pending (see NOTICE).
+Historical 0.1.0 note: Quirewise IR was not yet licensed when this candidate
+was written; it is now MIT licensed as of the 0.2.0 candidate.

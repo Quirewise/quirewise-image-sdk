@@ -163,5 +163,6 @@ the tests:
   angle rotation, flip, filtering/anti-aliasing or per-instance transforms.
 * QWIR/QWB wire format, dialect and serialized fields are unchanged from M2;
   provenance/diagnostics are state facts and are not serialised into projects.
-* Quirewise IR still declares no licence; product redistribution/publication is
-  not cleared while pending. MIT here covers only this product repository.
+* Quirewise IR is MIT licensed; other upstream components retain their own
+  licenses. Tagged releases and external distribution still require the
+  reviewed Check release gate.

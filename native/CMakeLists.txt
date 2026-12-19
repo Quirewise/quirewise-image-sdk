@@ -7,9 +7,15 @@
 # public pixels API; no PDF, PDF SDK or CLI target appears anywhere in this
 # file or in the exported interface.
 
-find_package(QuirewiseImage CONFIG REQUIRED)
-find_package(QuirewisePixel CONFIG REQUIRED)
-find_package(QuirewiseIr CONFIG REQUIRED)
+if(NOT TARGET Quirewise::Image)
+    find_package(QuirewiseImage CONFIG REQUIRED)
+endif()
+if(NOT TARGET Quirewise::Pixel)
+    find_package(QuirewisePixel CONFIG REQUIRED)
+endif()
+if(NOT TARGET Quirewise::Ir)
+    find_package(QuirewiseIr CONFIG REQUIRED)
+endif()
 
 # The SDK compiles against the optional ImageIr dialect header installed by
 # QuirewiseImage only when Image was built with

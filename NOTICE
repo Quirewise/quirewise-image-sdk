@@ -13,22 +13,18 @@ their own licenses and are not vendored into this repository:
   * Quirewise::Image        (libraries/quirewise-image, version 0.10.0, MIT)
   * Quirewise::ImageIr      (optional dialect target of the same Image package, MIT)
   * Quirewise::Pixel        (libraries/quirewise-pixel, ABI 1, MIT)
-  * Quirewise::Ir           (libraries/quirewise-ir, prototype 0.1.0; NO LICENCE
-                             is declared — see the licensing note below)
+  * Quirewise::Ir           (libraries/quirewise-ir, prototype 0.1.0, MIT)
 
-Licensing note (Quirewise IR)
------------------------------
+Quirewise IR licensing note
+---------------------------
 
-The Quirewise IR dependency (libraries/quirewise-ir) currently has NO LICENSE
-file.  Its README states that it is an internal local prototype and that "no
-licence is granted or implied for" it.  This SDK links Quirewise::Ir, uses its
-QWIR/QWB codecs and uses the org.quirewise.image dialect defined in the Image
-package.  The MIT licence in this repository applies only to the files in this
-repository; it does not grant any rights to Quirewise IR or to any other
-upstream component.  Redistribution, publication or external delivery of
-binaries or source packages produced from this repository is therefore NOT
-cleared while the Quirewise IR licence decision is pending; treat this
-repository and its build products as internal local candidates only.
+The Quirewise IR dependency (libraries/quirewise-ir) is licensed under the MIT
+License (see its `LICENSE`).  Its prototype status and unverified platform
+matrix are not changed by that license.  This SDK links Quirewise::Ir, uses
+its QWIR/QWB codecs and uses the org.quirewise.image dialect defined in the
+Image package.  Upstream components remain separate works under their own
+licenses; this NOTICE does not relicense third-party assets.  A tagged release
+and external distribution still follow the reviewed Check release gate.
 
 PNG encoding and decoding is performed by Quirewise::Image's public pixels
 API, which reaches the standalone Quirewise::Png package transitively.  The

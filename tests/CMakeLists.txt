@@ -12,8 +12,12 @@ set(QWI_TEST_FIXTURE_DIR "${CMAKE_CURRENT_LIST_DIR}/fixtures")
 # Imported targets are directory-scoped in CMake; locate the IR/Image targets
 # again here for the fixture helper (the SDK target itself is created in the
 # native/ subdirectory and is globally visible as Quirewise::ImageSdk).
-find_package(QuirewiseIr CONFIG REQUIRED)
-find_package(QuirewiseImage CONFIG REQUIRED)
+if(NOT TARGET Quirewise::Ir)
+    find_package(QuirewiseIr CONFIG REQUIRED)
+endif()
+if(NOT TARGET Quirewise::Image)
+    find_package(QuirewiseImage CONFIG REQUIRED)
+endif()
 
 # In a shared build the test executables load the SDK and its runtime
 # dependencies (Quirewise Image/ImageIr/IR/Pixel plus the installed M0-style

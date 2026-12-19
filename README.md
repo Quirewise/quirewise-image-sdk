@@ -10,9 +10,9 @@ import/export (explicit opaque-only rule), right-angle rotation, cropping,
 rational nearest-neighbour scaling, and loss/metadata/orientation/opacity
 diagnostics.
 
-Version **0.2.0** (M3 slice; ABI 1; M2 results preserved). Not a published
-release: local repositories only. Licensed MIT (see [LICENSE](LICENSE) and
-[NOTICE](NOTICE)).
+Version **0.2.0** (M3 slice; ABI 1; M2 results preserved). Not a tagged
+release; the public candidate is governed by the reviewed Check rules and
+locks. Licensed MIT (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
 
 | Artifact | Where |
 |---|---|
@@ -331,13 +331,9 @@ built or tested (see [docs/VERIFICATION.md](docs/VERIFICATION.md#unverified)).
 The files in this repository are licensed under the MIT License. See
 [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-**Licensing note — Quirewise IR is not MIT-licensed here.** The `Quirewise::Ir`
-dependency (`libraries/quirewise-ir`) has **no LICENSE file**, and its README
-states that no licence is granted or implied for the prototype. This SDK
-links and depends on Quirewise IR and uses its QWIR/QWB codecs and the
-`Quirewise::ImageIr` dialect. The MIT licence of this repository does not grant
-any rights to Quirewise IR or other upstream components, and redistribution or
-publication of binaries/packages built from this repository is **not cleared**
-while the Quirewise IR licence decision is pending. Treat this repository and
-its build products as an internal local candidate only. See
-[NOTICE](NOTICE) and [docs/THIRD-PARTY.md](docs/THIRD-PARTY.md).
+**Upstream licensing.** The `Quirewise::Ir` dependency
+(`libraries/quirewise-ir`) is also MIT-licensed (see that repository's
+`LICENSE` and README), so the reviewed native dependency set used by this SDK
+is MIT-compatible. Other upstream components retain their own licenses; see
+[NOTICE](NOTICE) and [docs/THIRD-PARTY.md](docs/THIRD-PARTY.md). This is a
+license fact, not a tagged-release or redistribution certification.

@@ -41,19 +41,15 @@ they are not a legal opinion.
 | `libraries/quirewise-pixel` (Pixel 1.0.0, ABI 1) | `LICENSE`: MIT. |
 | `libraries/quirewise-png` | `LICENSE`: MIT. |
 | `libraries/quirewise-core`, `quirewise-types`, `quirewise-deflate` (inspected transitive packages) | Each has an MIT `LICENSE`. |
-| `libraries/quirewise-ir` (IR prototype 0.1.0, ABI 1) | **No LICENSE file.** Its `README.md` states: "This is an internal local prototype. No licence is granted or implied for" the prototype, and "Remote publishing and a distribution licence require a separate decision; no licence is granted by this prototype." |
+| `libraries/quirewise-ir` (IR prototype 0.1.0, ABI 1) | `LICENSE`: MIT ("Copyright (c) 2026 Quirewise contributors"). Its prototype status and unverified platform matrix remain as documented. |
 
-### Quirewise IR licensing note (important)
+### Quirewise IR licensing note
 
 This SDK links `Quirewise::Ir`, uses its QWIR/QWB codecs and therefore depends
-on that prototype. **No licence is granted for Quirewise IR**, and nothing in
-this repository's MIT `LICENSE` or `NOTICE` should be read as granting rights
-to it. Redistribution, publication, external delivery or packaging of binaries
-or source built from this repository is **not cleared** while the Quirewise IR
-licence decision is pending. Treat this repository and its build products as an
-internal local candidate. If the product is to be distributed, the IR
-licence must be resolved first (for example by a separate decision on
-`libraries/quirewise-ir`), and the `NOTICE`/`THIRD-PARTY` facts re-verified.
+on that MIT-licensed prototype. The reviewed native dependency set is
+MIT-compatible; third-party assets and other repositories retain their own
+licenses. A tagged release and external distribution still require the
+reviewed Check release gate and evidence.
 
 ## Dart packages
 

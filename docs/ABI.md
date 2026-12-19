@@ -13,7 +13,7 @@
 | `Quirewise::Image` | 0.10.0 | must be built with `QUIREWISE_IMAGE_BUILD_IR_DIALECT=ON` |
 | `Quirewise::ImageIr` | dialect v1 | optional target of the Image package; `qwir_image_register_dialect` |
 | `Quirewise::Pixel` | 1.0.0, ABI 1 | direct link dependency (see THIRD-PARTY for runtime link note) |
-| `Quirewise::Ir` | 0.1.0 prototype, ABI 1 | QWIR/QWB codecs; **no licence declared** |
+| `Quirewise::Ir` | 0.1.0 prototype, ABI 1 | QWIR/QWB codecs; MIT licensed |
 
 The native ABI major is independent: a PDF SDK ABI, Image ABI or IR ABI change
 does not by itself change `QWI_ABI_VERSION`, and vice versa.

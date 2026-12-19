@@ -32,6 +32,33 @@ else()
         "find_dependency(QuirewiseImage CONFIG)\nfind_dependency(QuirewisePixel CONFIG)\nfind_dependency(QuirewiseIr CONFIG)")
 endif()
 
+# CI/Check can provide reviewed source checkouts instead of an installed
+# prefix.  In that superbuild mode the Image (including its ImageIr dialect),
+# Pixel and IR targets are built in-tree from the supplied source directories.
+# Normal installed-package consumers keep the find_package path below.
+if(QUIREWISE_IMAGE_SOURCE_DIR OR QUIREWISE_PIXEL_SOURCE_DIR OR QUIREWISE_IR_SOURCE_DIR)
+    foreach(_qw_sdk_dep IMAGE PIXEL IR)
+        if(NOT QUIREWISE_${_qw_sdk_dep}_SOURCE_DIR)
+            message(FATAL_ERROR
+                "In-tree dependencies require QUIREWISE_IMAGE_SOURCE_DIR, "
+                "QUIREWISE_PIXEL_SOURCE_DIR and QUIREWISE_IR_SOURCE_DIR together")
+        endif()
+    endforeach()
+    set(QUIREWISE_IMAGE_BUILD_IR_DIALECT ON CACHE BOOL "" FORCE)
+    set(QUIREWISE_IR_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(QUIREWISE_PIXEL_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(QUIREWISE_PIXEL_BUILD_BENCH OFF CACHE BOOL "" FORCE)
+    set(_qw_sdk_saved_testing ${BUILD_TESTING})
+    set(BUILD_TESTING OFF)
+    add_subdirectory("${QUIREWISE_IR_SOURCE_DIR}"
+        "${CMAKE_CURRENT_BINARY_DIR}/deps/quirewise-ir" EXCLUDE_FROM_ALL)
+    add_subdirectory("${QUIREWISE_PIXEL_SOURCE_DIR}"
+        "${CMAKE_CURRENT_BINARY_DIR}/deps/quirewise-pixel" EXCLUDE_FROM_ALL)
+    add_subdirectory("${QUIREWISE_IMAGE_SOURCE_DIR}"
+        "${CMAKE_CURRENT_BINARY_DIR}/deps/quirewise-image" EXCLUDE_FROM_ALL)
+    set(BUILD_TESTING ${_qw_sdk_saved_testing})
+endif()
+
 add_subdirectory(native)
 
 if(BUILD_TESTING AND QUIREWISE_IMAGE_SDK_BUILD_TESTS)
