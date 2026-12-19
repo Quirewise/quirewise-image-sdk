@@ -1,0 +1,32 @@
+# Build and tool output
+/build*/
+/.build-*/
+/cmake-build-*/
+*.o
+*.obj
+*.lo
+*.la
+*.a
+*.so
+*.so.*
+*.dll
+*.dylib
+*.exe
+*.pdb
+*.lib
+*.dll.a
+
+# Dart / pub
+.dart_tool/
+.pub/
+.pub-cache/
+.packages
+build/
+pubspec.lock
+coverage/
+
+# Local scratch
+*.tmp
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,8 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+@QWI_CONFIG_DEPENDENCIES@
+
+include("${CMAKE_CURRENT_LIST_DIR}/QuirewiseImageSdkTargets.cmake")
+
+check_required_components(QuirewiseImageSdk)

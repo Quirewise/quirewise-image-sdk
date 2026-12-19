@@ -1,0 +1,127 @@
+# Quirewise Image SDK - native library target.
+#
+# Direct dependencies are the Image package targets (Quirewise::Image plus its
+# optional dialect target Quirewise::ImageIr, used to register the
+# org.quirewise.image types when saving/opening QWIR), Quirewise::Pixel and
+# Quirewise::Ir.  PNG encoding/decoding is reached through Quirewise::Image's
+# public pixels API; no PDF, PDF SDK or CLI target appears anywhere in this
+# file or in the exported interface.
+
+find_package(QuirewiseImage CONFIG REQUIRED)
+find_package(QuirewisePixel CONFIG REQUIRED)
+find_package(QuirewiseIr CONFIG REQUIRED)
+
+# The SDK compiles against the optional ImageIr dialect header installed by
+# QuirewiseImage only when Image was built with
+# -DQUIREWISE_IMAGE_BUILD_IR_DIALECT=ON.  Fail with the exact remedy instead
+# of an obscure "quirewise/image/image_ir.h: No such file" compile error.
+if(NOT TARGET Quirewise::ImageIr)
+    message(FATAL_ERROR
+        "Quirewise::ImageIr was not found in the QuirewiseImage package at "
+        "'${QuirewiseImage_DIR}'.  Build and install libraries/quirewise-image with "
+        "-DQUIREWISE_IMAGE_BUILD_IR_DIALECT=ON (and Quirewise::Ir available), then set "
+        "CMAKE_PREFIX_PATH / QuirewiseImage_DIR to that install prefix.  A plain "
+        "baseline Image install predating ImageIr is not sufficient.")
+endif()
+
+set(QWI_SOURCES
+    src/qwi_abi.c
+    src/qwi_error.c
+    src/qwi_core.c
+    src/qwi_project.c
+    src/qwi_output.c
+    src/qwi_ir.c)
+
+add_library(quirewise_image_sdk ${QWI_LIBRARY_TYPE} ${QWI_SOURCES})
+add_library(Quirewise::ImageSdk ALIAS quirewise_image_sdk)
+set_target_properties(quirewise_image_sdk PROPERTIES
+    EXPORT_NAME ImageSdk
+    OUTPUT_NAME quirewise_image_sdk
+    POSITION_INDEPENDENT_CODE ON
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF)
+target_compile_features(quirewise_image_sdk PUBLIC c_std_11)
+target_include_directories(quirewise_image_sdk
+    PUBLIC
+        "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+
+# PRIVATE keeps dependency headers out of the public SDK interface; CMake still
+# records the static link dependencies as $<LINK_ONLY:...> in the export.
+target_link_libraries(quirewise_image_sdk
+    PRIVATE Quirewise::Image Quirewise::ImageIr Quirewise::Pixel Quirewise::Ir)
+
+if(QUIREWISE_IMAGE_SDK_BUILD_SHARED)
+    target_compile_definitions(quirewise_image_sdk
+        PRIVATE QWI_EXPORTS
+        PUBLIC QWI_SHARED)
+    if(WIN32)
+        # Explicit export list: only qwi_* symbols are visible from the DLL.
+        target_sources(quirewise_image_sdk PRIVATE cmake/quirewise_image_sdk.def)
+        set_target_properties(quirewise_image_sdk PROPERTIES PREFIX "")
+        if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+            # Ship a self-contained DLL: no libgcc_s or libwinpthread imports.
+            target_link_options(quirewise_image_sdk PRIVATE -static)
+        endif()
+    else()
+        set_target_properties(quirewise_image_sdk PROPERTIES
+            C_VISIBILITY_PRESET hidden
+            VISIBILITY_INLINES_HIDDEN ON
+            VERSION "${PROJECT_VERSION}"
+            SOVERSION 1
+            INSTALL_RPATH "$ORIGIN"
+            INSTALL_RPATH_USE_LINK_PATH TRUE)
+        target_link_options(quirewise_image_sdk PRIVATE
+            "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/quirewise_image_sdk.map")
+    endif()
+endif()
+
+if(MSVC)
+    target_compile_options(quirewise_image_sdk PRIVATE /W4)
+else()
+    target_compile_options(quirewise_image_sdk PRIVATE -Wall -Wextra -Wpedantic
+        -Wshadow -Wstrict-prototypes -Wmissing-prototypes)
+    if(QUIREWISE_IMAGE_SDK_WERROR)
+        target_compile_options(quirewise_image_sdk PRIVATE -Werror)
+    endif()
+endif()
+
+# ---- Install / export ------------------------------------------------------
+
+install(TARGETS quirewise_image_sdk EXPORT QuirewiseImageSdkTargets
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    INCLUDES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+install(DIRECTORY include/ DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+install(EXPORT QuirewiseImageSdkTargets
+    FILE QuirewiseImageSdkTargets.cmake
+    NAMESPACE Quirewise::
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/QuirewiseImageSdk")
+
+configure_package_config_file(
+    cmake/QuirewiseImageSdkConfig.cmake.in
+    "${CMAKE_CURRENT_BINARY_DIR}/QuirewiseImageSdkConfig.cmake"
+    INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/QuirewiseImageSdk")
+write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/QuirewiseImageSdkConfigVersion.cmake"
+    VERSION "${PROJECT_VERSION}"
+    COMPATIBILITY SameMajorVersion)
+install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/QuirewiseImageSdkConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/QuirewiseImageSdkConfigVersion.cmake"
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/QuirewiseImageSdk")
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../README.md")
+    install(FILES
+        "${CMAKE_CURRENT_SOURCE_DIR}/../README.md"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../CHANGELOG.md"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../LICENSE"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../NOTICE"
+        DESTINATION "${CMAKE_INSTALL_DOCDIR}")
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../docs")
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../docs/"
+        DESTINATION "${CMAKE_INSTALL_DOCDIR}/docs")
+endif()

@@ -1,0 +1,258 @@
+/*
+ * Quirewise Image SDK - version, identity, ABI gate, capability table and
+ * stable status/category names.
+ *
+ * Only plain C11 is used here; this file does not depend on IR, Image or
+ * Pixel, so a binding can compile a minimal loader probe from it.
+ */
+#include "qwi_internal.h"
+
+#include <stdio.h>
+#include <string.h>
+
+unsigned int qwi_abi_version(void)
+{
+    return (unsigned int)QWI_ABI_VERSION;
+}
+
+const char *qwi_abi_library_id(void)
+{
+    return QWI_LIBRARY_ID;
+}
+
+const char *qwi_version_string(void)
+{
+    return QWI_VERSION_STRING;
+}
+
+static const QwiCapability qwi_capability_table[] = {
+    { "open.rgba8",
+      "Create a project from tightly packed, top-down, straight RGBA8 pixels" },
+    { "open.png.static8",
+      "Decode one static 8-bit PNG (colour types 0, 2, 3, 4, 6) to straight RGBA8; "
+      "multi-frame and other bit depths are rejected" },
+    { "open.ir.text",
+      "Open a self-contained QWIR text project using the org.quirewise.image v1 dialect" },
+    { "open.ir.binary",
+      "Open a self-contained QWB binary project using the org.quirewise.image v1 dialect" },
+    { "snapshot.immutable",
+      "Capture immutable snapshots that stay readable across edits, undo and project release" },
+    { "edit.duplicate",
+      "Duplicate a placement bound to the same resource object; the canvas grows when needed" },
+    { "edit.grayscale",
+      "Apply Y = (77R + 150G + 29B + 128) >> 8 to one placement, preserving alpha and "
+      "all other bindings" },
+    { "edit.undo",
+      "Restore the previous state, including resource bindings and sharing" },
+    { "render.rgba8",
+      "Render tight, top-down, straight RGBA8 pixels with no row padding" },
+    { "encode.png",
+      "Encode the rendered canvas as a lossless static 8-bit RGBA PNG" },
+    { "save.ir.text",
+      "Save a self-contained QWIR text project preserving instances, sharing and pixels" },
+    { "save.ir.binary",
+      "Save a self-contained QWB binary project preserving instances, sharing and pixels" },
+    { NULL, NULL }
+};
+
+const QwiCapability *qwi_capabilities(void)
+{
+    return qwi_capability_table;
+}
+
+const char *qwi_status_name(QwiStatus status)
+{
+    switch (status) {
+    case QWI_OK:
+        return "ok";
+    case QWI_E_INVALID_ARGUMENT:
+        return "invalid_argument";
+    case QWI_E_LIBRARY:
+        return "library";
+    case QWI_E_ABI:
+        return "abi";
+    case QWI_E_CORRUPT:
+        return "corrupt";
+    case QWI_E_UNSUPPORTED:
+        return "unsupported";
+    case QWI_E_LIMIT:
+        return "limit";
+    case QWI_E_NOMEM:
+        return "nomem";
+    case QWI_E_CLOSED:
+        return "closed";
+    case QWI_E_INTERNAL:
+        return "internal";
+    case QWI_E_STATE:
+        return "state";
+    case QWI_E_NOT_FOUND:
+        return "not_found";
+    case QWI_E_OUT_OF_RANGE:
+        return "out_of_range";
+    default:
+        return "unknown";
+    }
+}
+
+const char *qwi_error_category_name(QwiErrorCategory category)
+{
+    switch (category) {
+    case QWI_ERROR_NONE:
+        return "none";
+    case QWI_ERROR_INCOMPATIBLE_LIBRARY:
+        return "incompatible_library";
+    case QWI_ERROR_MALFORMED:
+        return "malformed";
+    case QWI_ERROR_UNSUPPORTED:
+        return "unsupported";
+    case QWI_ERROR_OUT_OF_RANGE:
+        return "out_of_range";
+    case QWI_ERROR_TOO_LARGE:
+        return "too_large";
+    case QWI_ERROR_CANCELLED:
+        return "cancelled";
+    case QWI_ERROR_CLOSED:
+        return "closed";
+    case QWI_ERROR_MISSING_DIALECT:
+        return "missing_dialect";
+    case QWI_ERROR_FIDELITY_LOSS:
+        return "fidelity_loss";
+    case QWI_ERROR_IO:
+        return "io";
+    case QWI_ERROR_INTERNAL:
+        return "internal";
+    case QWI_ERROR_INVALID_ARGUMENT:
+        return "invalid_argument";
+    case QWI_ERROR_MEMORY:
+        return "memory";
+    case QWI_ERROR_STATE:
+        return "state";
+    case QWI_ERROR_NOT_FOUND:
+        return "not_found";
+    default:
+        return "unknown";
+    }
+}
+
+/* Compare one public layout pair against the library's compiled values. */
+static int qwi_layout_mismatch(const char *field, uint32_t expected_size,
+                               uint32_t expected_align,
+                               uint32_t actual_size, uint32_t actual_align,
+                               char *message, size_t message_size)
+{
+    if (expected_size == actual_size && expected_align == actual_align) {
+        return 0;
+    }
+    (void)snprintf(message, message_size,
+                   "public layout mismatch in %s: caller expects size %u align %u, "
+                   "library reports size %u align %u",
+                   field, (unsigned)expected_size, (unsigned)expected_align,
+                   (unsigned)actual_size, (unsigned)actual_align);
+    return 1;
+}
+
+QwiStatus qwi_abi_check(const QwiAbiCheck *expected, QwiAbiInfo *out_info)
+{
+    char layout_message[QWI_ERROR_MESSAGE_MAX];
+    int mismatch = 0;
+
+    qwi__error_reset("qwi_abi_check");
+    if (out_info != NULL) {
+        memset(out_info, 0, sizeof(*out_info));
+    }
+    if (expected == NULL) {
+        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "argument.null",
+                         "qwi_abi_check requires a non-NULL expected QwiAbiCheck");
+    }
+
+    /* Only struct_size is read before the header layout is known to match. */
+    if (expected->struct_size != (uint32_t)sizeof(QwiAbiCheck)) {
+        return qwi__fail(QWI_E_ABI, QWI_ERROR_INCOMPATIBLE_LIBRARY, "abi.layout",
+                         "QwiAbiCheck struct_size is %u, library expects %u; "
+                         "the caller and library structures do not match",
+                         (unsigned)expected->struct_size, (unsigned)sizeof(QwiAbiCheck));
+    }
+    if (expected->abi_version != (uint32_t)QWI_ABI_VERSION) {
+        return qwi__fail(QWI_E_ABI, QWI_ERROR_INCOMPATIBLE_LIBRARY, "abi.version",
+                         "caller expects ABI major %u, library implements ABI major %u; "
+                         "no fallback to another ABI is attempted",
+                         (unsigned)expected->abi_version, (unsigned)QWI_ABI_VERSION);
+    }
+    if (expected->reserved != 0u) {
+        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "abi.reserved",
+                         "QwiAbiCheck.reserved must be 0 (got %u)",
+                         (unsigned)expected->reserved);
+    }
+    if (expected->library_id == NULL) {
+        return qwi__fail(QWI_E_LIBRARY, QWI_ERROR_INCOMPATIBLE_LIBRARY, "abi.identity",
+                         "QwiAbiCheck.library_id is NULL; expected library identity \"%s\"",
+                         QWI_LIBRARY_ID);
+    }
+    if (strcmp(expected->library_id, QWI_LIBRARY_ID) != 0) {
+        return qwi__fail(QWI_E_LIBRARY, QWI_ERROR_INCOMPATIBLE_LIBRARY, "abi.identity",
+                         "wrong library identity \"%.64s\" (expected \"%s\"); "
+                         "this is not the Quirewise Image SDK",
+                         expected->library_id, QWI_LIBRARY_ID);
+    }
+    if (expected->version_major != 0u &&
+        expected->version_major != (uint32_t)QWI_VERSION_MAJOR) {
+        return qwi__fail(QWI_E_ABI, QWI_ERROR_INCOMPATIBLE_LIBRARY, "abi.version",
+                         "caller requires release major %u, library is %s",
+                         (unsigned)expected->version_major, QWI_VERSION_STRING);
+    }
+
+    layout_message[0] = '\0';
+    mismatch |= qwi_layout_mismatch("context_options", expected->layout.context_options_size,
+                                    expected->layout.context_options_align,
+                                    (uint32_t)sizeof(QwiContextOptions),
+                                    (uint32_t)QWI_ALIGNOF(QwiContextOptions), layout_message,
+                                    sizeof(layout_message));
+    mismatch |= qwi_layout_mismatch("abi_info", expected->layout.abi_info_size,
+                                    expected->layout.abi_info_align,
+                                    (uint32_t)sizeof(QwiAbiInfo),
+                                    (uint32_t)QWI_ALIGNOF(QwiAbiInfo), layout_message,
+                                    sizeof(layout_message));
+    mismatch |= qwi_layout_mismatch("abi_check", expected->layout.abi_check_size,
+                                    expected->layout.abi_check_align,
+                                    (uint32_t)sizeof(QwiAbiCheck),
+                                    (uint32_t)QWI_ALIGNOF(QwiAbiCheck), layout_message,
+                                    sizeof(layout_message));
+    mismatch |= qwi_layout_mismatch("error_info", expected->layout.error_info_size,
+                                    expected->layout.error_info_align,
+                                    (uint32_t)sizeof(QwiErrorInfo),
+                                    (uint32_t)QWI_ALIGNOF(QwiErrorInfo), layout_message,
+                                    sizeof(layout_message));
+    mismatch |=
+        qwi_layout_mismatch("instance_info", expected->layout.instance_info_size,
+                            expected->layout.instance_info_align,
+                            (uint32_t)sizeof(QwiInstanceInfo),
+                            (uint32_t)QWI_ALIGNOF(QwiInstanceInfo), layout_message,
+                            sizeof(layout_message));
+    mismatch |= qwi_layout_mismatch("buffer_info", expected->layout.buffer_info_size,
+                                    expected->layout.buffer_info_align,
+                                    (uint32_t)sizeof(QwiBufferInfo),
+                                    (uint32_t)QWI_ALIGNOF(QwiBufferInfo), layout_message,
+                                    sizeof(layout_message));
+    mismatch |= qwi_layout_mismatch("capability", expected->layout.capability_size,
+                                    expected->layout.capability_align,
+                                    (uint32_t)sizeof(QwiCapability),
+                                    (uint32_t)QWI_ALIGNOF(QwiCapability), layout_message,
+                                    sizeof(layout_message));
+    if (mismatch != 0) {
+        return qwi__fail(QWI_E_ABI, QWI_ERROR_INCOMPATIBLE_LIBRARY, "abi.layout", "%s",
+                         layout_message);
+    }
+
+    if (out_info != NULL) {
+        memset(out_info, 0, sizeof(*out_info));
+        out_info->struct_size = (uint32_t)sizeof(QwiAbiInfo);
+        out_info->abi_version = (uint32_t)QWI_ABI_VERSION;
+        out_info->version_major = (uint32_t)QWI_VERSION_MAJOR;
+        out_info->version_minor = (uint32_t)QWI_VERSION_MINOR;
+        out_info->version_patch = (uint32_t)QWI_VERSION_PATCH;
+        out_info->reserved = 0u;
+        out_info->library_id = QWI_LIBRARY_ID;
+        out_info->version_string = QWI_VERSION_STRING;
+    }
+    return QWI_OK;
+}

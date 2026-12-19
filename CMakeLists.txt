@@ -1,0 +1,43 @@
+cmake_minimum_required(VERSION 3.21)
+project(QuirewiseImageSdk VERSION 0.1.0 LANGUAGES C CXX)
+
+# Quirewise Image SDK - standalone product repository.
+#
+# The native C11 library is built here (static or shared, see
+# QUIREWISE_IMAGE_SDK_BUILD_SHARED).  The Dart FFI package under
+# bindings/dart and its examples have their own pubspec files and are not
+# built by CMake.  Dependencies come from installed CMake packages:
+# QuirewiseImage, QuirewisePixel and QuirewiseIr (previously installed
+# Quirewise libraries and the workspace IR library).  No PDF, PDF SDK or CLI
+# target is referenced or linked.
+
+include(GNUInstallDirs)
+include(CTest)
+include(CMakePackageConfigHelpers)
+
+option(QUIREWISE_IMAGE_SDK_BUILD_SHARED
+    "Build quirewise_image_sdk as a shared library (OFF = static)" OFF)
+option(QUIREWISE_IMAGE_SDK_BUILD_TESTS "Build the native C test suite" ON)
+option(QUIREWISE_IMAGE_SDK_BUILD_EXAMPLES "Build the native C example" ON)
+option(QUIREWISE_IMAGE_SDK_WERROR "Treat native SDK warnings as errors" OFF)
+
+if(QUIREWISE_IMAGE_SDK_BUILD_SHARED)
+    set(QWI_LIBRARY_TYPE SHARED)
+    set(QWI_CONFIG_DEPENDENCIES "")
+else()
+    set(QWI_LIBRARY_TYPE STATIC)
+    # A static consumer needs the dependency packages at link time; a shared
+    # SDK resolves them through its own dynamic dependencies.
+    set(QWI_CONFIG_DEPENDENCIES
+        "find_dependency(QuirewiseImage CONFIG)\nfind_dependency(QuirewisePixel CONFIG)\nfind_dependency(QuirewiseIr CONFIG)")
+endif()
+
+add_subdirectory(native)
+
+if(BUILD_TESTING AND QUIREWISE_IMAGE_SDK_BUILD_TESTS)
+    add_subdirectory(tests)
+endif()
+
+if(QUIREWISE_IMAGE_SDK_BUILD_EXAMPLES)
+    add_subdirectory(examples/c)
+endif()

@@ -1,0 +1,198 @@
+/*
+ * Quirewise Image SDK - private implementation header.  Never installed.
+ */
+#ifndef QWI_INTERNAL_H
+#define QWI_INTERNAL_H
+
+#include "quirewise/image_sdk/qwi.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define QWI_CONTEXT_MAGIC 0x51574943u /* "QWIC" */
+#define QWI_ERROR_MESSAGE_MAX 320
+#define QWI_ERROR_DETAIL_MAX 64
+#define QWI_ERROR_OPERATION_MAX 48
+
+/* ------------------------------------------------------------------------- */
+/* Thread-local structured error                                             */
+/* ------------------------------------------------------------------------- */
+
+typedef struct QwiErrorState {
+    QwiStatus status;
+    QwiErrorCategory category;
+    char operation[QWI_ERROR_OPERATION_MAX];
+    char message[QWI_ERROR_MESSAGE_MAX];
+    char detail[QWI_ERROR_DETAIL_MAX];
+} QwiErrorState;
+
+/* Copy a C string safely; always NUL terminates when size > 0. */
+void qwi__copy_cstr(char *destination, size_t size, const char *source);
+
+/* Reset the calling thread's error record and set the current operation name.
+ * Called at entry of every operational entry point.  Pure query/name getters
+ * and the qwi_error_* family do not call it. */
+void qwi__error_reset(const char *operation);
+
+/* Record a failure for the current operation and return `status`.  `format`
+ * may be NULL; `detail` may be NULL (stored as ""). */
+QwiStatus qwi__fail(QwiStatus status, QwiErrorCategory category, const char *detail,
+                    const char *format, ...);
+/* Status most recently recorded on this thread (QWI_OK when none). */
+QwiStatus qwi__last_status(void);
+#if defined(__GNUC__) || defined(__clang__)
+#define QWI_PRINTF_LIKE(a, b) __attribute__((format(printf, a, b)))
+#else
+#define QWI_PRINTF_LIKE(a, b)
+#endif
+
+/* ------------------------------------------------------------------------- */
+/* Handles and context                                                       */
+/* ------------------------------------------------------------------------- */
+
+typedef enum QwiHandleKind {
+    QWI_HANDLE_PROJECT = 1,
+    QWI_HANDLE_SNAPSHOT = 2,
+    QWI_HANDLE_BUFFER = 3
+} QwiHandleKind;
+
+/*
+ * Public handles (QwiContext, QwiProject, QwiSnapshot, QwiBuffer) are opaque
+ * pointers to the following structures.  They live in a per-context linked
+ * list and are never freed or reused before qwi_context_release(), so a
+ * released handle can still be recognised as closed without touching freed
+ * memory.  The payload is freed when the handle is released.
+ */
+typedef struct QwiHandle {
+    struct QwiHandle *next;
+    struct QwiContext *context;
+    uint32_t kind; /* QwiHandleKind */
+    uint32_t released;
+    void *payload;
+} QwiHandle;
+
+struct QwiContext {
+    uint32_t magic;
+    uint32_t max_dimension;
+    uint32_t max_instances;
+    uint64_t max_pixels;
+    uint64_t max_encoded_bytes;
+    uint64_t max_undo_depth;
+    QwiHandle *handles;
+};
+
+/* ------------------------------------------------------------------------- */
+/* Immutable resources, placements and states                                */
+/* ------------------------------------------------------------------------- */
+
+typedef struct QwiResource {
+    uint32_t refcount;
+    char id[QWI_ID_MAX];
+    uint32_t width;
+    uint32_t height;
+    size_t size; /* width * height * 4 */
+    uint8_t *rgba;
+} QwiResource;
+
+typedef struct QwiPlacement {
+    char id[QWI_ID_MAX];
+    QwiResource *resource;
+    int64_t x;
+    int64_t y;
+    int64_t order;
+} QwiPlacement;
+
+/* A state is immutable once published.  Placements are stored in ascending
+ * `order`, which is also the guaranteed unique paint order. */
+typedef struct QwiState {
+    uint32_t refcount;
+    char canvas_id[QWI_ID_MAX];
+    uint32_t width;
+    uint32_t height;
+    uint32_t placement_count;
+    QwiPlacement *placements;
+} QwiState;
+
+typedef struct QwiProjectObj {
+    struct QwiContext *context;
+    QwiState *current; /* owned reference */
+    QwiState **undo;   /* owned references; undo[undo_count - 1] is most recent */
+    uint32_t undo_count;
+    uint32_t undo_capacity;
+} QwiProjectObj;
+
+typedef struct QwiSnapshotObj {
+    QwiState *state; /* owned reference; independent of the project's lifetime */
+    struct QwiContext *context; /* context that owns the snapshot handle */
+} QwiSnapshotObj;
+
+typedef struct QwiBufferObj {
+    uint8_t *data;
+    size_t size;
+    uint32_t format; /* QwiBufferFormat */
+    uint32_t width;
+    uint32_t height;
+    void (*release_fn)(void *);
+    void *release_arg;
+} QwiBufferObj;
+
+/* ------------------------------------------------------------------------- */
+/* Core helpers (qwi_core.c)                                                 */
+/* ------------------------------------------------------------------------- */
+
+QwiResource *qwi__resource_new(const char *id, uint32_t width, uint32_t height,
+                               uint8_t *rgba_taken);
+void qwi__resource_ref(QwiResource *resource);
+void qwi__resource_unref(QwiResource *resource);
+
+QwiState *qwi__state_new(const char *canvas_id, uint32_t width, uint32_t height);
+void qwi__state_ref(QwiState *state);
+void qwi__state_unref(QwiState *state);
+/* Deep-copies placements (each resource gains a reference) and canvas id. */
+QwiState *qwi__state_clone(const QwiState *source);
+/* Returns 1 when `candidate` is already used by the canvas id, an instance id
+ * or a resource id of `state` (or by canvas_id if not covered). */
+int qwi__state_id_used(const QwiState *state, const char *candidate);
+/* Writes a unique id to out (size QWI_ID_MAX): `base`, or `base-2`, `base-3`,
+ * ... truncated as needed to fit. */
+void qwi__state_unique_id(const QwiState *state, const char *base, char *out);
+
+QwiHandle *qwi__handle_new(QwiContext *context, QwiHandleKind kind, void *payload);
+/* Resolve a handle for an operation.  Returns the payload, or NULL after
+ * recording QWI_E_CLOSED (closed.handle). */
+void *qwi__resolve_handle(const void *handle, QwiHandleKind kind);
+/* Release helper for the public *_release() functions: NULL, already released,
+ * unknown-kind and double releases are tolerated no-ops. */
+void qwi__release_handle(void *handle, QwiHandleKind kind);
+
+/* Payload destructors, called by qwi__release_handle / context release. */
+void qwi__project_payload_free(QwiProjectObj *project);
+void qwi__snapshot_payload_free(QwiSnapshotObj *snapshot);
+void qwi__buffer_payload_free(QwiBufferObj *buffer);
+
+/* Create a buffer handle from owned bytes.  `release_fn(release_arg)` is
+ * called exactly once to free the bytes (release_arg is usually data).  On
+ * failure the bytes are released here and NULL is returned with QWI_E_NOMEM
+ * recorded. */
+QwiBuffer *qwi__buffer_new(QwiContext *context, uint8_t *data, size_t size, uint32_t format,
+                           uint32_t width, uint32_t height, void (*release_fn)(void *),
+                           void *release_arg);
+
+/* ------------------------------------------------------------------------- */
+/* Project / editing / PNG / IR / output entry internals                     */
+/* ------------------------------------------------------------------------- */
+
+/* Create the standard one-instance state ("canvas" / "first" / "source", at
+ * 0,0 order 0) taking ownership of the RGBA bytes.  Used by from_rgba and
+ * open_bytes. */
+QwiStatus qwi__project_from_rgba_owned(QwiContext *context, uint32_t width, uint32_t height,
+                                       uint8_t *rgba_taken, QwiProject **out_project);
+
+/* Reset `project`'s undo history (used by open_ir). */
+void qwi__project_clear_undo(QwiProjectObj *project);
+
+/* Pixel helpers shared by qwi_ir.c and project.c. */
+QwiStatus qwi__check_geometry(QwiContext *context, uint32_t width, uint32_t height);
+
+#endif /* QWI_INTERNAL_H */

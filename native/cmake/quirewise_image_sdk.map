@@ -1,0 +1,34 @@
+{
+  global:
+    qwi_abi_check;
+    qwi_abi_library_id;
+    qwi_abi_version;
+    qwi_apply;
+    qwi_buffer_data;
+    qwi_buffer_info;
+    qwi_buffer_release;
+    qwi_capabilities;
+    qwi_context_create;
+    qwi_context_release;
+    qwi_duplicate;
+    qwi_encode;
+    qwi_error_category;
+    qwi_error_category_name;
+    qwi_error_get;
+    qwi_error_message;
+    qwi_error_operation;
+    qwi_from_rgba;
+    qwi_list_instances;
+    qwi_open_bytes;
+    qwi_open_ir;
+    qwi_project_release;
+    qwi_render;
+    qwi_save_ir;
+    qwi_snapshot;
+    qwi_snapshot_release;
+    qwi_status_name;
+    qwi_undo;
+    qwi_version_string;
+  local:
+    *;
+};
