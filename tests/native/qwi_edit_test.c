@@ -1,6 +1,6 @@
 /*
  * Quirewise Image SDK - snapshot, duplicate, grayscale, undo and sharing
- * tests.  The first test mirrors contract.dart's verifySharedImage flow using
+ * tests.  The first test mirrors the public Dart contract's verifySharedImage flow using
  * only the native C API; the remaining tests cover canvas growth, the exact
  * integer luma rule with alpha preservation, undo depth and error behaviour.
  */

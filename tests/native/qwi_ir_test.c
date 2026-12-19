@@ -249,23 +249,32 @@ static void test_host_text_fixture_matches_sdk_creation(void)
         qwi_buffer_release(saved);
         CHECK(saved_bytes != NULL && saved_size > 0u);
         if (saved_bytes != NULL) {
-            CHECK(strstr((const char *)saved_bytes, "org.quirewise.image:Canvas@1") != NULL);
-            CHECK(strstr((const char *)saved_bytes, "org.quirewise.image:Rgba8Image@1") != NULL);
-            CHECK(strstr((const char *)saved_bytes, "org.quirewise.image:Placement@1") != NULL);
-            CHECK(strstr((const char *)saved_bytes, "module image") != NULL);
-            CHECK(strstr((const char *)saved_bytes, "@canvas") != NULL);
-            CHECK(strstr((const char *)saved_bytes, "@source") != NULL);
-            CHECK(strstr((const char *)saved_bytes, "@first") != NULL);
-            CHECK(strstr((const char *)saved_bytes, "@second") != NULL);
-            /* One Rgba8Image payload block is emitted for the shared source. */
-            {
-                const char *cursor = (const char *)saved_bytes;
-                int blocks = 0;
-                while ((cursor = strstr(cursor, "block $b")) != NULL) {
-                    blocks++;
-                    cursor += 8;
+            /* Buffer bytes are not NUL terminated (size is exact): make a
+             * terminated copy before any string inspection. */
+            char *text_copy = (char *)malloc(saved_size + 1u);
+            CHECK(text_copy != NULL);
+            if (text_copy != NULL) {
+                memcpy(text_copy, saved_bytes, saved_size);
+                text_copy[saved_size] = '\0';
+                CHECK(strstr(text_copy, "org.quirewise.image:Canvas@1") != NULL);
+                CHECK(strstr(text_copy, "org.quirewise.image:Rgba8Image@1") != NULL);
+                CHECK(strstr(text_copy, "org.quirewise.image:Placement@1") != NULL);
+                CHECK(strstr(text_copy, "module image") != NULL);
+                CHECK(strstr(text_copy, "@canvas") != NULL);
+                CHECK(strstr(text_copy, "@source") != NULL);
+                CHECK(strstr(text_copy, "@first") != NULL);
+                CHECK(strstr(text_copy, "@second") != NULL);
+                /* One Rgba8Image payload block is emitted for the shared source. */
+                {
+                    const char *cursor = text_copy;
+                    int blocks = 0;
+                    while ((cursor = strstr(cursor, "block $b")) != NULL) {
+                        blocks++;
+                        cursor += 8;
+                    }
+                    CHECK(blocks == 1);
                 }
-                CHECK(blocks == 1);
+                free(text_copy);
             }
             CHECK_OK(qwi_open_ir(context, saved_bytes, saved_size, QWI_IR_TEXT, &reopened));
             free(saved_bytes);
@@ -553,14 +562,20 @@ static void test_self_contained_via_file_removal(void)
     /* The QWIR text embeds its payload; it has no path/file/include/code
      * references.  Check that the full red payload is literally present. */
     if (bytes != NULL) {
-        const char *text = (const char *)bytes;
-        CHECK(strstr(text, "block $b") != NULL);
-        CHECK(strstr(text, "bytes = hex \"") != NULL);
-        CHECK(strstr(text, "ff0000ff") != NULL);
-        CHECK(strstr(text, "file:") == NULL);
-        CHECK(strstr(text, "http:") == NULL);
-        CHECK(strstr(text, "include") == NULL);
-        CHECK(strstr(text, ".png") == NULL);
+        char *text = (char *)malloc(size + 1u);
+        CHECK(text != NULL);
+        if (text != NULL) {
+            memcpy(text, bytes, size);
+            text[size] = '\0';
+            CHECK(strstr(text, "block $b") != NULL);
+            CHECK(strstr(text, "bytes = hex \"") != NULL);
+            CHECK(strstr(text, "ff0000ff") != NULL);
+            CHECK(strstr(text, "file:") == NULL);
+            CHECK(strstr(text, "http:") == NULL);
+            CHECK(strstr(text, "include") == NULL);
+            CHECK(strstr(text, ".png") == NULL);
+            free(text);
+        }
         /* Write the document to a temporary file, read it back, delete it,
          * then open the in-memory bytes: only the bytes are the project. */
         CHECK(qwi_test_write_file(path, bytes, size));
