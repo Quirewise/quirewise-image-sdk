@@ -7,8 +7,8 @@
 // carry path/identity details.
 import 'constants.dart';
 
-/// Stable failure family.  Contract.dart names are preserved; the final four
-/// values extend the set for C statuses not represented in the proposal.
+/// Stable failure family.  The public Dart contract names are preserved; the
+/// final four values extend the set for C statuses not represented there.
 enum ImageFailure {
   incompatibleLibrary,
   malformed,

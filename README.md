@@ -127,6 +127,7 @@ QwiContext *ctx = NULL;
 QwiProject *project = NULL;
 QwiSnapshot *snapshot = NULL;
 QwiBuffer *png = NULL;
+QwiBuffer *text = NULL;
 QwiInstanceInfo instances[4];
 size_t count = 0;
 uint8_t red[4] = { 255, 0, 0, 255 };
@@ -140,11 +141,12 @@ qwi_snapshot(project, &snapshot);
 qwi_list_instances(snapshot, instances, 4, &count);    /* first, second ordered by paint order */
 qwi_encode(snapshot, QWI_OUTPUT_PNG, &png);        /* lossless 2x1 RGBA PNG */
 qwi_buffer_data(png, NULL);                        /* borrow bytes; qwi_buffer_release(png) frees */
-qwi_save_ir(snapshot, QWI_IR_TEXT, NULL);          /* (demo: release the NULL out is invalid; see docs) */
+qwi_save_ir(snapshot, QWI_IR_TEXT, &text);         /* self-contained project bytes */
+qwi_buffer_data(text, NULL);                       /* borrow bytes; qwi_buffer_release(text) frees */
 ```
 
-(The last line is intentionally not a real call — pass a real `QwiBuffer **`
-and release with `qwi_buffer_release`. See [examples/c/qwi_consumer.c](examples/c/qwi_consumer.c)
+Output buffers are passed as real `QwiBuffer **` out parameters and released with
+`qwi_buffer_release`. See [examples/c/qwi_consumer.c](examples/c/qwi_consumer.c)
 for the complete compiling example and the Dart lessons for the full loop.)
 
 Key semantics, all specified in the header and [docs/API.md](docs/API.md):
