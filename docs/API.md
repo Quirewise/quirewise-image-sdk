@@ -77,14 +77,15 @@ const QwiCapability *qwi_capabilities(void);
 ```
 
 A static, NULL-terminated array (sentinel `{NULL, NULL}`) of capabilities this
-build implements and its tests exercise; do not free. Product 0.2.0 (ABI 1)
-publishes 19 ids:
+build implements and its tests exercise; do not free. The preview build (ABI 1)
+publishes 22 ids:
 `open.rgba8`, `open.png.static8`, `open.ir.text`, `open.ir.binary`,
 `snapshot.immutable`, `edit.duplicate`, `edit.grayscale`, `edit.undo`,
 `render.rgba8`, `encode.png`, `save.ir.text`, `save.ir.binary`, then (0.2.0):
 `open.jpeg`, `encode.jpeg`, `edit.crop`, `edit.rotate`, `edit.scale`,
-`diagnostics.source`, `diagnostics.encode`. Absence means "not supported in
-ABI 1". See [CAPABILITIES.md](CAPABILITIES.md).
+`diagnostics.source`, `diagnostics.encode`, followed by `render.region`,
+`preview.indexed`, `preview.rows`. Query capabilities before resolving
+the new symbols. See [Preview access](PREVIEW.md) and [Capabilities](CAPABILITIES.md).
 
 ## 2. Statuses, categories and structured errors
 
@@ -107,14 +108,14 @@ positive, values frozen for ABI 1; new codes may be appended):
 | 11 | `QWI_E_NOT_FOUND` | unknown instance id |
 | 12 | `QWI_E_OUT_OF_RANGE` | numeric argument outside its valid domain |
 | 13 | `QWI_E_FIDELITY` | appended in 0.2.0: a lossy/limiting target cannot preserve the data (JPEG export of non-opaque pixels); nothing written |
+| 14 | `QWI_E_CANCELLED` | Preview cancelled without an output buffer |
 
 `QwiErrorCategory` is a coarse stable family. Values 1–11 match the Dart
 binding's `ImageFailure` names; 12–15 cover additional C situations:
 `none=0`, `incompatible_library=1`, `malformed=2`, `unsupported=3`,
-`out_of_range=4`, `too_large=5`, `cancelled=6` (reserved), `closed=7`,
+`out_of_range=4`, `too_large=5`, `cancelled=6`, `closed=7`,
 `missing_dialect=8`, `fidelity_loss=9` (produced since 0.2.0 for
-`QWI_E_FIDELITY`; reserved in M2), `io=10` (reserved: the
-in-memory API performs no file I/O), `internal=11`, `invalid_argument=12`,
+`QWI_E_FIDELITY`; reserved in M2), `io=10` (short positional read), `internal=11`, `invalid_argument=12`,
 `memory=13`, `state=14`, `not_found=15`.
 
 Stable names: `qwi_status_name(QwiStatus)` → `ok`, `invalid_argument`,

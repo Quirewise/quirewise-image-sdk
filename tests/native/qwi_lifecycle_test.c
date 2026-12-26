@@ -305,7 +305,7 @@ static void test_wrong_kind_and_release_order(void)
     CHECK_ERROR(qwi_duplicate((QwiProject *)snapshot, "first", 0, 0, NULL), QWI_E_CLOSED,
                 QWI_ERROR_CLOSED, "closed.handle");
     {
-        QwiSnapshot *unused = NULL;
+        QwiBuffer *unused = NULL;
         CHECK_ERROR(qwi_list_instances((const QwiSnapshot *)project, NULL, 0u, &size),
                     QWI_E_CLOSED, QWI_ERROR_CLOSED, "closed.handle");
         CHECK_ERROR(qwi_render((const QwiSnapshot *)project, &unused), QWI_E_CLOSED,

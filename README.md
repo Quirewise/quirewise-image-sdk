@@ -10,9 +10,8 @@ import/export (explicit opaque-only rule), right-angle rotation, cropping,
 rational nearest-neighbour scaling, and loss/metadata/orientation/opacity
 diagnostics.
 
-Version **0.2.0** (M3 slice; ABI 1; M2 results preserved). Not a tagged
-release; the public candidate is governed by the reviewed Check rules and
-locks. Licensed MIT (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
+Version **0.2.0** adds indexed previews and shared frame caching on ABI 1.
+Licensed Apache-2.0 (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
 
 | Artifact | Where |
 |---|---|
@@ -24,7 +23,7 @@ locks. Licensed MIT (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
 | C tests, fixtures, external C/C++ consumer, scripts | [`tests/`](tests/) |
 | English documentation | [`docs/`](docs/) |
 
-## Capabilities (ABI 1, product 0.2.0, M3 slice)
+## Capabilities (ABI 1, including preview support)
 
 Only features that are implemented **and exercised by the test suite** are
 published by `qwi_capabilities()` or listed here. The full matrix, limits and
@@ -48,14 +47,19 @@ out-of-scope list are in [docs/CAPABILITIES.md](docs/CAPABILITIES.md).
 | `edit.rotate` | Whole-canvas clockwise rotation by 90/180/270 (1–3 quarter-turns): dimensions swap for 90/270, every RGBA byte moves exactly, resources keep ids so sharing/distinct bindings persist; other values → `rotate.quarters` |
 | `edit.scale` | Whole-canvas rational scale `num/den` with exact nearest-neighbour centre sampling and round-half-up dimensions (≥1), placement origins mapped and clamped right/down only; zero ratio → `scale.ratio`; derived limits → `limit.dimension` / `limit.pixels` before allocation; resources keep ids/sharing |
 | `diagnostics.source` | `qwi_snapshot_diagnostics`: provenance (`rgba8`/`png`/`jpeg`/`ir_text`/`ir_binary`), lossy source, raw EXIF orientation + present flag (never applied), metadata discarded, current canvas fully opaque |
+| `render.region` | Read a rectangular snapshot region in C or Dart |
+| `preview.indexed` | Select a frame, page or layer and reuse decoded pixels within a byte budget |
+| `preview.rows` | Supply raw RGBA8 row spans through a positional C callback |
 | `diagnostics.encode` | `qwi_encode_diagnostics`: per target lossy / requires opaque / metadata-free / orientation ignored |
 
-Explicitly **not** in ABI 1 (rejected with a stable diagnostic, never silently
-substituted): JPEG export of non-opaque canvases, JPEG precision other than
+Use [read-only previews](docs/PREVIEW.md) for indexed reads. The editing
+entry points retain their original input and fidelity rules.
+
+The editor excludes JPEG export of non-opaque canvases, JPEG precision other than
 8-bit, PNG animation / multi-frame decode, 16-bit or other non-8-bit PNG,
 per-instance transforms, flipping, arbitrary-angle rotation, resampling
 filters/anti-aliasing, blending, colour management or metadata preservation,
-cancellation, caller-supplied allocators and a worker-isolate execution
+edit cancellation, caller-supplied allocators and a worker-isolate execution
 policy. See [docs/CAPABILITIES.md](docs/CAPABILITIES.md).
 
 ## Dependency boundary
@@ -328,12 +332,12 @@ built or tested (see [docs/VERIFICATION.md](docs/VERIFICATION.md#unverified)).
 
 ## License
 
-The files in this repository are licensed under the MIT License. See
+The files in this repository are licensed under the Apache-2.0 License. See
 [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 **Upstream licensing.** The `Quirewise::Ir` dependency
-(`libraries/quirewise-ir`) is also MIT-licensed (see that repository's
+(`libraries/quirewise-ir`) is also Apache-2.0-licensed (see that repository's
 `LICENSE` and README), so the reviewed native dependency set used by this SDK
-is MIT-compatible. Other upstream components retain their own licenses; see
+is Apache-2.0-compatible. Other upstream components retain their own licenses; see
 [NOTICE](NOTICE) and [docs/THIRD-PARTY.md](docs/THIRD-PARTY.md). This is a
 license fact, not a tagged-release or redistribution certification.

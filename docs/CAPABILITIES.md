@@ -1,4 +1,4 @@
-# Capabilities (native ABI 1, product 0.2.0, M3 slice)
+# Capabilities (native ABI 1, including unreleased preview support)
 
 This table is authoritative for what the product actually supports. The
 static table returned by `qwi_capabilities()` lists exactly the implemented and
@@ -9,7 +9,7 @@ same ABI major 1 and append symbols, one status (`QWI_E_FIDELITY = 13`), one
 buffer format (`QWI_BUFFER_JPEG = 5`) and two structures; no existing
 signature, numeric value or structure layout changed.
 
-## Published capabilities (19 ids, in table order)
+## Published capabilities (22 ids, in table order)
 
 ### M2 capabilities (preserved)
 
@@ -40,6 +40,16 @@ signature, numeric value or structure layout changed.
 | `diagnostics.source` | `qwi_snapshot_diagnostics(snapshot, &info)` reports source provenance (`rgba8`/`png`/`jpeg`/`ir_text`/`ir_binary`), raw EXIF orientation 0..8 and whether it is present with value 2..8 (never applied), whether JPEG metadata was discarded, and whether the current rendered canvas is **fully opaque** (every alpha == 255, including uncovered pixels). Provenance travels with the state across edits/undo/transforms; it is not serialised in IR (reopening reports `ir_text`/`ir_binary`) | `qwi_jpeg_test`, `qwi_transform_test`, Dart `jpeg_test`, `transform_test` |
 | `diagnostics.encode` | `qwi_encode_diagnostics(target, &info)`: PNG → `METADATA_FREE | ORIENTATION_IGNORED`; JPEG → `LOSSY | REQUIRES_OPAQUE | METADATA_FREE | ORIENTATION_IGNORED`. Unknown target → `QWI_E_INVALID_ARGUMENT` (`argument.enum`) | `qwi_jpeg_test`, Dart `jpeg_test` |
 
+### Read-only preview additions
+
+The final three identifiers are documented in [Preview access](PREVIEW.md).
+
+| Capability | Operation | Verification |
+|---|---|---|
+| `render.region` | Intersect placements with a rectangle, preserving paint order | C and Dart preview tests |
+| `preview.indexed` | Indexed decode, timing, bounded retention and independent output | C and Dart preview tests |
+| `preview.rows` | Read selected RGBA spans directly through a C callback | C preview test |
+
 All transforms are whole-canvas, all-or-nothing edits: success publishes a new
 immutable state and records the previous state for `qwi_undo`; failure leaves
 the project, undo history and every existing snapshot unchanged and publishes
@@ -67,7 +77,7 @@ duplicate/grayscale.
 | Unknown instance id / undo with empty history / released or wrong-kind handle | unchanged | `instance.not_found`, `undo.empty`, `closed.handle` |
 | Unknown output format, IR encoding, operation or enum argument | `QWI_E_INVALID_ARGUMENT` | `argument.enum` |
 
-## Out of scope in ABI 1 (not implemented, not advertised)
+## Editing limitations
 
 * Any lossy **decode** other than JPEG (no HEIC/WebP/AVIF/etc. via this API);
   no animated JPEG/MPO, no JPEG 2000 through this product, no JPEG with alpha.
@@ -81,9 +91,9 @@ duplicate/grayscale.
   shear, perspective, arbitrary resampling filters, anti-aliasing, blending,
   alpha compositing/flattening.
 * PNG/JPEG metadata preservation or passthrough (ICC, EXIF, XMP, text chunks).
-* Multiple canvases/pages; asynchronous cancellation (`QWI_ERROR_CANCELLED`
-  reserved); caller-supplied allocators; a worker-isolate execution policy.
-* Streaming/incremental codecs, region rendering, parallel codecs, benchmarks
+* Multi-page editing, edit cancellation, caller-supplied allocators and a
+  worker-isolate execution policy.
+* Streaming/incremental codecs, parallel codecs, benchmark
   claims; 32-bit hosts (Dart binding rejects non-64-bit layouts).
 * Redo, branching history, persisted undo history across save/reopen.
 

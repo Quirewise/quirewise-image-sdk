@@ -13,7 +13,7 @@
 | `Quirewise::Image` | 0.10.0 | must be built with `QUIREWISE_IMAGE_BUILD_IR_DIALECT=ON` |
 | `Quirewise::ImageIr` | dialect v1 | optional target of the Image package; `qwir_image_register_dialect` |
 | `Quirewise::Pixel` | 1.0.0, ABI 1 | direct link dependency (see THIRD-PARTY for runtime link note) |
-| `Quirewise::Ir` | 0.1.0 prototype, ABI 1 | QWIR/QWB codecs; MIT licensed |
+| `Quirewise::Ir` | 0.1.0 prototype, ABI 1 | QWIR/QWB codecs; Apache-2.0 licensed |
 
 The native ABI major is independent: a PDF SDK ABI, Image ABI or IR ABI change
 does not by itself change `QWI_ABI_VERSION`, and vice versa.
@@ -52,7 +52,7 @@ before the gate). The test suite covers a real non-SDK shared library, a fake
 reporting ABI 99, a fake reporting ABI 1 with the wrong identity, a missing
 path, a non-library text file and an empty path (argument error).
 
-## Exported symbols (34)
+## Exported symbols (45 including preview support)
 
 `nm -D --defined-only libquirewise_image_sdk.so` in the tested shared build
 returns exactly these symbols, all beginning with `qwi_`; no upstream `qw_*`,
@@ -76,9 +76,20 @@ qwi_undo                qwi_version_string
 0.2.0 (M3 slice, ABI major still 1) appends exactly five symbols:
 `qwi_crop`, `qwi_rotate`, `qwi_scale`, `qwi_snapshot_diagnostics`,
 `qwi_encode_diagnostics`. The version script (`native/cmake/quirewise_image_sdk.map`)
-and Windows `.def` list all 34. Bindings loading 0.2.0 must eagerly resolve
+and Windows `.def` include all 34. Bindings loading 0.2.0 must eagerly resolve
 them; a 0.1.0 library missing these symbols is rejected as an incomplete
-required-symbol set (no optional probing), consistent with the rule below.
+required-symbol set.
+
+Preview builds add eleven optional symbols. Use the capability table to
+detect support before resolving them. The statistics call accepts an explicit
+size for `QwiPreviewStats`, a sequence of ten native `uint64_t` values.
+
+```
+qwi_render_region       qwi_preview_open         qwi_preview_open_rows
+qwi_preview_share       qwi_preview_read         qwi_preview_timing
+qwi_preview_stats       qwi_preview_set_budget   qwi_preview_cancel
+qwi_preview_reset_cancel qwi_preview_release
+```
 
 `native/cmake/quirewise_image_sdk.map` (Linux link options) and
 `native/cmake/quirewise_image_sdk.def` (Windows `LIBRARY
@@ -157,8 +168,9 @@ For ABI 1:
 * New public symbols may be added; all public names start with `qwi_`.
 * Required-symbol resolution is eager. A binding built for a newer minor
   revision cannot load an older library that lacks a newly required symbol; it
-  must report the missing symbol, not probe optional symbols. The Dart binding
-  follows this rule.
+  must report the missing required symbol. The Dart binding resolves the
+  original editing API eagerly. It checks the capability table before using
+  preview or region functions on demand.
 * ABI major is independent of product release numbers. The product version
   (0.1.x M2, 0.2.x M3 slice) and the QWIR/QWB prototype wire format versions are separate; the
   wire formats are not frozen standards (see [QWIR.md](QWIR.md)).

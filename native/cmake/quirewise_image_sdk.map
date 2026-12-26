@@ -23,7 +23,18 @@
     qwi_list_instances;
     qwi_open_bytes;
     qwi_open_ir;
+    qwi_preview_cancel;
+    qwi_preview_open;
+    qwi_preview_open_rows;
+    qwi_preview_read;
+    qwi_preview_release;
+    qwi_preview_reset_cancel;
+    qwi_preview_set_budget;
+    qwi_preview_share;
+    qwi_preview_stats;
+    qwi_preview_timing;
     qwi_project_release;
+    qwi_render_region;
     qwi_render;
     qwi_rotate;
     qwi_save_ir;

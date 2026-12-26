@@ -33,7 +33,7 @@ silently substituting another format.
 There is no PDF, PDF SDK or CLI dependency. All dependency repositories are in
 the same workspace (`libraries/quirewise-*`). See
 [THIRD-PARTY.md](THIRD-PARTY.md) for the boundary and licence facts (the
-reviewed native dependency set, including Quirewise IR, is MIT licensed).
+reviewed native dependency set, including Quirewise IR, is Apache-2.0 licensed).
 
 ### 1a. Building Image + ImageIr from source (if no prefix has it yet)
 

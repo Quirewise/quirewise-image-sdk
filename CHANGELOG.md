@@ -4,7 +4,15 @@ All notable changes to the Quirewise Image SDK product repository are
 recorded here. The native ABI major and the Dart package version are versioned
 separately from the Quirewise IR and Image libraries.
 
-## 0.2.0 — M3 slice (unreleased public candidate; Check-governed)
+## 0.2.0
+
+- Add bounded snapshot rendering and read-only indexed previews in C and Dart.
+- Add native positional RGBA8 reads, cache sharing and cancellation. ABI 1
+  appends status 14 for cancelled reads. The project and wire formats stay
+  unchanged. Dart implementations of the runtime and snapshot interfaces
+  need to implement the new preview and region methods.
+
+### Editing and encoding
 
 ABI major stays **1**: new symbols, one appended status, one appended buffer
 format and two new structures; all 0.1.0 signatures, structure layouts and
@@ -102,7 +110,7 @@ Known limitations: JPEG encode uses Image's default lossy quality with no
 quality/metadata/orientation options; EXIF orientation is never applied;
 transforms are whole-canvas only (no per-instance transforms, flips,
 arbitrary-angle rotation, interpolation filters); Linux x86_64 only was built
-and tested. Quirewise IR is MIT licensed; tagged releases still require the
+and tested. Quirewise IR is Apache-2.0 licensed; tagged releases still require the
 reviewed Check release gate.
 
 ## 0.1.0 — M2 candidate (unreleased; historical)
@@ -175,4 +183,4 @@ Known limitations: Linux x86_64 verified only (Windows/other targets not
 built or tested); no JPEG, animation, scaling, cropping, colour management,
 cancellation, custom allocators or worker-isolate execution in ABI 1.
 Historical 0.1.0 note: Quirewise IR was not yet licensed when this candidate
-was written; it is now MIT licensed as of the 0.2.0 candidate.
+was written; it is now Apache-2.0 licensed as of the 0.2.0 candidate.

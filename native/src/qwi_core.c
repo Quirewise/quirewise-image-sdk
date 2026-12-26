@@ -117,6 +117,9 @@ void qwi_context_release(QwiContext *context)
         QwiHandle *next = handle->next;
         if (handle->released == 0u && handle->payload != NULL) {
             switch (handle->kind) {
+            case (uint32_t)QWI_HANDLE_PREVIEW:
+                qwi__preview_payload_free(handle->payload);
+                break;
             case (uint32_t)QWI_HANDLE_PROJECT:
                 qwi__project_payload_free((QwiProjectObj *)handle->payload);
                 break;
@@ -150,7 +153,7 @@ QwiHandle *qwi__handle_new(QwiContext *context, QwiHandleKind kind, void *payloa
     if (handle == NULL) {
         (void)qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
                         "out of memory allocating a %s handle",
-                        kind == QWI_HANDLE_PROJECT
+                        kind == QWI_HANDLE_PREVIEW ? "preview" : kind == QWI_HANDLE_PROJECT
                             ? "project"
                             : (kind == QWI_HANDLE_SNAPSHOT ? "snapshot" : "buffer"));
         return NULL;
@@ -207,6 +210,9 @@ void qwi__release_handle(void *handle, QwiHandleKind kind)
     payload = resolved->payload;
     resolved->payload = NULL;
     switch (kind) {
+    case QWI_HANDLE_PREVIEW:
+        qwi__preview_payload_free(payload);
+        break;
     case QWI_HANDLE_PROJECT:
         qwi__project_payload_free((QwiProjectObj *)payload);
         break;

@@ -72,6 +72,9 @@ static const QwiCapability qwi_capability_table[] = {
     { "diagnostics.encode",
       "Report encode-target facts: lossy, requires opaque pixels, metadata-free output and "
       "EXIF orientation ignored" },
+    { "render.region", "Render a bounded snapshot rectangle into straight RGBA8" },
+    { "preview.indexed", "Read indexed display frames, pages and layers with a bounded cache" },
+    { "preview.rows", "Read only intersecting RGBA8 row spans from a positional source" },
     { NULL, NULL }
 };
 
@@ -109,6 +112,8 @@ const char *qwi_status_name(QwiStatus status)
         return "not_found";
     case QWI_E_OUT_OF_RANGE:
         return "out_of_range";
+    case QWI_E_CANCELLED:
+        return "cancelled";
     case QWI_E_FIDELITY:
         return "fidelity";
     default:
