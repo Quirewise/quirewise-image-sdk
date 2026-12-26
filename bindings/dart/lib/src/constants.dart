@@ -33,6 +33,7 @@ const int qwiEState = 10;
 const int qwiENotFound = 11;
 const int qwiEOutOfRange = 12;
 const int qwiEFidelity = 13;
+const int qwiECancelled = 14;
 
 // Native error categories (QwiErrorCategory).  Values 1..11 match the
 // ImageFailure names in order; 12..15 are the C-specific additions.

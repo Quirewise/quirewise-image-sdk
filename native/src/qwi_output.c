@@ -16,9 +16,12 @@
 #include <string.h>
 
 /* Render a validated state into a newly allocated tight RGBA8 buffer. */
-static QwiStatus qwi_state_render(const QwiState *state, uint8_t **out_rgba)
+static QwiStatus qwi_state_render(const QwiState *state, uint32_t x, uint32_t y,
+                                  uint32_t width, uint32_t height, uint64_t *copied,
+                                  uint8_t **out_rgba)
 {
-    size_t total = (size_t)state->width * (size_t)state->height * 4u;
+    size_t total = (size_t)width * height * 4u;
+    uint64_t bytes = 0;
     uint8_t *rgba;
     uint32_t index;
 
@@ -28,7 +31,7 @@ static QwiStatus qwi_state_render(const QwiState *state, uint8_t **out_rgba)
         return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
                          "out of memory allocating a %ux%u RGBA8 render target "
                          "(%llu bytes)",
-                         (unsigned)state->width, (unsigned)state->height,
+                         (unsigned)width, (unsigned)height,
                          (unsigned long long)total);
     }
     for (index = 0u; index < state->placement_count; index++) {
@@ -46,29 +49,38 @@ static QwiStatus qwi_state_render(const QwiState *state, uint8_t **out_rgba)
                              "instance \"%.64s\" lies outside the canvas while rendering",
                              placement->id);
         }
-        for (row = 0u; row < resource->height; row++) {
-            size_t target_offset =
-                (((size_t)(placement->y + (int64_t)row) * (size_t)state->width) +
-                 (size_t)placement->x) *
-                4u;
-            memcpy(rgba + target_offset,
-                   resource->rgba + (size_t)row * (size_t)resource->width * 4u,
-                   (size_t)resource->width * 4u);
+        uint32_t px = (uint32_t)placement->x, py = (uint32_t)placement->y;
+        uint32_t left = px > x ? px : x, top = py > y ? py : y;
+        uint32_t right = px + resource->width, bottom = py + resource->height;
+        if (right > x + width) right = x + width;
+        if (bottom > y + height) bottom = y + height;
+        if (right <= left || bottom <= top) continue;
+        size_t span = (size_t)(right - left) * 4u;
+        for (row = top; row < bottom; row++) {
+            memcpy(rgba + ((size_t)(row - y) * width + (left - x)) * 4u,
+                   resource->rgba + ((size_t)(row - py) * resource->width + (left - px)) * 4u,
+                   span);
         }
+        bytes += (uint64_t)span * (bottom - top);
     }
+    if (copied) *copied = bytes;
     *out_rgba = rgba;
     return QWI_OK;
 }
 
-QwiStatus qwi_render(const QwiSnapshot *snapshot, QwiBuffer **out_buffer)
+static QwiStatus render_rect(const QwiSnapshot *snapshot, uint32_t x, uint32_t y,
+                             uint32_t width, uint32_t height, uint64_t *copied,
+                             QwiBuffer **out_buffer, int full)
 {
+    uint64_t bytes = 0;
+    if (copied) *copied = 0;
     QwiSnapshotObj *object;
     QwiState *state;
     uint8_t *rgba = NULL;
     QwiBuffer *buffer;
     QwiStatus status;
 
-    qwi__error_reset("qwi_render");
+    qwi__error_reset(full ? "qwi_render" : "qwi_render_region");
     if (out_buffer == NULL) {
         return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "argument.null",
                          "qwi_render requires a non-NULL out_buffer");
@@ -79,18 +91,39 @@ QwiStatus qwi_render(const QwiSnapshot *snapshot, QwiBuffer **out_buffer)
         return qwi__last_status();
     }
     state = object->state;
-    status = qwi_state_render(state, &rgba);
+    if (full) {
+        width = state->width;
+        height = state->height;
+    }
+    if (!width || !height || width > state->width || height > state->height ||
+        x > state->width - width || y > state->height - height)
+        return qwi__fail(QWI_E_OUT_OF_RANGE, QWI_ERROR_OUT_OF_RANGE, "render.region",
+                         "rectangle outside snapshot");
+    status = qwi_state_render(state, x, y, width, height, &bytes, &rgba);
     if (status != QWI_OK) {
         return status;
     }
-    buffer = qwi__buffer_new(object->context, rgba, (size_t)state->width * state->height * 4u,
-                             (uint32_t)QWI_BUFFER_RGBA8, state->width, state->height, free,
+    buffer = qwi__buffer_new(object->context, rgba, (size_t)width * height * 4u,
+                             (uint32_t)QWI_BUFFER_RGBA8, width, height, free,
                              rgba);
     if (buffer == NULL) {
         return qwi__last_status();
     }
     *out_buffer = buffer;
+    if (copied) *copied = bytes;
     return QWI_OK;
+}
+
+QwiStatus qwi_render(const QwiSnapshot *snapshot, QwiBuffer **out_buffer)
+{
+    return render_rect(snapshot, 0, 0, 0, 0, NULL, out_buffer, 1);
+}
+
+QwiStatus qwi_render_region(const QwiSnapshot *snapshot, uint32_t x, uint32_t y,
+                            uint32_t width, uint32_t height, uint64_t *copied,
+                            QwiBuffer **out_buffer)
+{
+    return render_rect(snapshot, x, y, width, height, copied, out_buffer, 0);
 }
 
 static int qwi_rgba_all_opaque(const uint8_t *rgba, size_t pixel_count, size_t *out_bad_index)
@@ -242,7 +275,7 @@ QwiStatus qwi_encode(const QwiSnapshot *snapshot, QwiOutputFormat target,
         return qwi__last_status();
     }
     state = object->state;
-    status = qwi_state_render(state, &rgba);
+    status = qwi_state_render(state, 0, 0, state->width, state->height, NULL, &rgba);
     if (status != QWI_OK) {
         return status;
     }

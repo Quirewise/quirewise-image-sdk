@@ -119,9 +119,9 @@ native token (`png.bit_depth`, `ir.unknown_type`, `limit.dimension`,
 `operation` is the native entry point name; `message` is the native English
 message. Since 0.2.0 `fidelityLoss` is produced from native
 `QWI_E_FIDELITY` (category `fidelity_loss`) for JPEG export of non-opaque
-canvases. `cancelled` and `io` remain non-native: ABI 1 never produces
-`cancelled` from native calls, and `io` is only used by the Dart loader for an
-unreadable path.
+canvases. Native preview reads can report cancellation or short reads.
+Dart preview calls run on the calling isolate. See [preview access](../../docs/PREVIEW.md)
+for the Dart region and frame selection APIs.
 
 `ImageFailure` is a strict superset of the public Dart contract's enum: the
 first eleven names/order match; `invalidArgument`, `memory`, `state`,
@@ -159,7 +159,7 @@ first eleven names/order match; `invalidArgument`, `memory`, `state`,
 * Not supported: non-opaque JPEG export, JPEG quality/metadata/orientation
   control, EXIF orientation application, JPEG precision other than 8-bit,
   per-instance transforms, flipping, arbitrary-angle rotation, interpolation
-  filters/blending, colour management, animation/other formats, redo,
+  filters/blending, colour management, animation editing, redo,
   persisted undo history, cancellation, caller-supplied allocators,
   streaming. See `docs/CAPABILITIES.md`.
 * Methods are `Future`-returning for an async-ready API, but native calls run

@@ -31,6 +31,7 @@ import 'sha256.dart';
 final class QwiContext extends Opaque {}
 
 final class QwiProject extends Opaque {}
+final class QwiPreview extends Opaque {}
 
 final class QwiSnapshot extends Opaque {}
 
@@ -379,6 +380,8 @@ String _statusToken(int status) {
       return 'not_found';
     case qwiEOutOfRange:
       return 'out_of_range';
+    case qwiECancelled:
+      return 'cancelled';
     case qwiEFidelity:
       return 'fidelity';
     default:
@@ -398,7 +401,10 @@ typedef NativeInstance = ({String id, String resource, int x, int y, int order})
 /// implementation detail of [QuirewiseImageRuntime]; it is not exported from
 /// the public library.
 class QuirewiseNativeLibrary {
+  final DynamicLibrary _library;
+
   QuirewiseNativeLibrary._({
+    required DynamicLibrary library,
     required this.libraryPath,
     required this.librarySha256,
     required this.identity,
@@ -429,7 +435,8 @@ class QuirewiseNativeLibrary {
     required _ScaleD scaleFn,
     required _SnapshotDiagnosticsD snapshotDiagnosticsFn,
     required _EncodeDiagnosticsD encodeDiagnosticsFn,
-  })  : _abiCheckFn = abiCheckFn,
+  })  : _library = library,
+        _abiCheckFn = abiCheckFn,
         _capabilitiesFn = capabilitiesFn,
         _errorGetFn = errorGetFn,
         _contextCreateFn = contextCreateFn,
@@ -623,6 +630,7 @@ class QuirewiseNativeLibrary {
     }
 
     final QuirewiseNativeLibrary native = QuirewiseNativeLibrary._(
+      library: library,
       libraryPath: absolutePath,
       librarySha256: sha256,
       identity: identity,
@@ -1007,6 +1015,86 @@ class QuirewiseNativeLibrary {
     }
   }
 
+  // Resolve optional ABI 1 additions only after the identity and capability
+  // checks, keeping the original editing path usable on earlier libraries.
+  void _requireFeature(String id) {
+    if (!capabilities().contains(id)) {
+      throw ImageSdkError(code: ImageFailure.unsupported, operation: id,
+          message: 'This library does not provide $id', detail: 'capability.missing',
+          status: qwiEUnsupported, statusName: 'unsupported');
+    }
+  }
+
+  (Pointer<QwiPreview>, int) openPreview(Uint8List bytes, int budget) {
+    final context = _requireContext();
+    _requireFeature('preview.indexed');
+    final open = _library.lookupFunction<
+        Int32 Function(Pointer<QwiContext>, Pointer<Uint8>, UintPtr, Uint64,
+            Pointer<Pointer<QwiPreview>>, Pointer<UintPtr>),
+        int Function(Pointer<QwiContext>, Pointer<Uint8>, int, int,
+            Pointer<Pointer<QwiPreview>>, Pointer<UintPtr>)>('qwi_preview_open');
+    final out = calloc<Pointer<QwiPreview>>();
+    final count = calloc<UintPtr>();
+    try {
+      return _withNativeBytes(bytes, (data, length) {
+        if (open(context, data, length, budget, out, count) != qwiOk) {
+          _throwNativeError();
+        }
+        return (out.value, count.value);
+      });
+    } finally {
+      calloc.free(out);
+      calloc.free(count);
+    }
+  }
+
+  void releasePreview(Pointer<QwiPreview> preview) {
+    _library.lookupFunction<Void Function(Pointer<QwiPreview>),
+        void Function(Pointer<QwiPreview>)>('qwi_preview_release')(preview);
+  }
+
+  ({int delayMs, int? loops}) previewTiming(Pointer<QwiPreview> preview, int index) {
+    final timing = _library.lookupFunction<
+        Int32 Function(Pointer<QwiPreview>, UintPtr, Pointer<Uint32>,
+            Pointer<Uint32>, Pointer<Int32>),
+        int Function(Pointer<QwiPreview>, int, Pointer<Uint32>,
+            Pointer<Uint32>, Pointer<Int32>)>('qwi_preview_timing');
+    final delay = calloc<Uint32>();
+    final loops = calloc<Uint32>();
+    final present = calloc<Int32>();
+    try {
+      if (timing(preview, index, delay, loops, present) != qwiOk) {
+        _throwNativeError();
+      }
+      return (delayMs: delay.value, loops: present.value == 0 ? null : loops.value);
+    } finally {
+      calloc.free(delay);
+      calloc.free(loops);
+      calloc.free(present);
+    }
+  }
+
+  ({int width, int height, Uint8List rgba}) previewRead(
+      Pointer<QwiPreview> preview, int index, int x, int y, int width, int height) {
+    final read = _library.lookupFunction<
+        Int32 Function(Pointer<QwiPreview>, UintPtr, Uint32, Uint32, Uint32,
+            Uint32, Pointer<Pointer<QwiBuffer>>),
+        int Function(Pointer<QwiPreview>, int, int, int, int, int,
+            Pointer<Pointer<QwiBuffer>>)>('qwi_preview_read');
+    return _readRaster((out) => read(preview, index, x, y, width, height, out));
+  }
+
+  ({int width, int height, Uint8List rgba}) renderRegion(
+      Pointer<QwiSnapshot> snapshot, int x, int y, int width, int height) {
+    _requireFeature('render.region');
+    final render = _library.lookupFunction<
+        Int32 Function(Pointer<QwiSnapshot>, Uint32, Uint32, Uint32,
+            Uint32, Pointer<Uint64>, Pointer<Pointer<QwiBuffer>>),
+        int Function(Pointer<QwiSnapshot>, int, int, int, int,
+            Pointer<Uint64>, Pointer<Pointer<QwiBuffer>>)>('qwi_render_region');
+    return _readRaster((out) => render(snapshot, x, y, width, height, nullptr, out));
+  }
+
   Pointer<QwiProject> openBytes(Uint8List encoded) {
     final Pointer<QwiContext> context = _requireContext();
     final Pointer<Pointer<QwiProject>> out = calloc<Pointer<QwiProject>>();
@@ -1234,10 +1322,13 @@ class QuirewiseNativeLibrary {
   }
 
   ({int width, int height, Uint8List rgba}) renderRaster(
-      Pointer<QwiSnapshot> snapshot) {
+      Pointer<QwiSnapshot> snapshot) => _readRaster((out) => _renderFn(snapshot, out));
+
+  ({int width, int height, Uint8List rgba}) _readRaster(
+      int Function(Pointer<Pointer<QwiBuffer>>) read) {
     final Pointer<Pointer<QwiBuffer>> out = calloc<Pointer<QwiBuffer>>();
     try {
-      final int status = _renderFn(snapshot, out);
+      final int status = read(out);
       if (status != qwiOk) {
         _throwNativeError();
       }

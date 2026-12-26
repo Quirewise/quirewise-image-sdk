@@ -65,6 +65,9 @@ const List<String> expectedCapabilities = <String>[
   'edit.scale',
   'diagnostics.source',
   'diagnostics.encode',
+  'render.region',
+  'preview.indexed',
+  'preview.rows',
 ];
 
 /// Loads a fresh runtime from the explicit [QWI_LIBRARY] path.

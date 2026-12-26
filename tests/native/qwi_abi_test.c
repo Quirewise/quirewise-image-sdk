@@ -203,6 +203,7 @@ static void test_capability_table(void)
         "render.rgba8",  "encode.png",       "save.ir.text",   "save.ir.binary",
         "open.jpeg",     "encode.jpeg",      "edit.crop",      "edit.rotate",
         "edit.scale",    "diagnostics.source", "diagnostics.encode",
+        "render.region", "preview.indexed", "preview.rows",
     };
     const QwiCapability *capabilities = qwi_capabilities();
     size_t count = 0u;
@@ -264,6 +265,7 @@ static void test_stable_names(void)
         { QWI_E_NOT_FOUND, "not_found" },
         { QWI_E_OUT_OF_RANGE, "out_of_range" },
         { QWI_E_FIDELITY, "fidelity" },
+        { QWI_E_CANCELLED, "cancelled" },
     };
     static const struct {
         QwiErrorCategory category;

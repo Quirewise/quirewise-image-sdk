@@ -1,6 +1,6 @@
 # Third-party components, dependency boundary and licence facts
 
-This product repository is MIT-licensed (see [LICENSE](../LICENSE)). It does
+This product repository is Apache-2.0-licensed (see [LICENSE](../LICENSE)). It does
 **not** vendor its Quirewise dependencies: they are built and installed
 separately as CMake packages and linked at build time.
 
@@ -37,17 +37,17 @@ they are not a legal opinion.
 
 | Component | Licence evidence |
 |---|---|
-| `libraries/quirewise-image` (Image, 0.10.0) | `LICENSE`: MIT ("Copyright (c) 2026 Quirewise contributors"). The optional `ImageIr` target is source added in the same repository (`include/quirewise/image/image_ir.h`, `src/ir/image_ir.c`) and is covered by that repository's MIT `LICENSE`. |
-| `libraries/quirewise-pixel` (Pixel 1.0.0, ABI 1) | `LICENSE`: MIT. |
-| `libraries/quirewise-png` | `LICENSE`: MIT. |
-| `libraries/quirewise-core`, `quirewise-types`, `quirewise-deflate` (inspected transitive packages) | Each has an MIT `LICENSE`. |
-| `libraries/quirewise-ir` (IR prototype 0.1.0, ABI 1) | `LICENSE`: MIT ("Copyright (c) 2026 Quirewise contributors"). Its prototype status and unverified platform matrix remain as documented. |
+| `libraries/quirewise-image` (Image, 0.10.0) | `LICENSE`: Apache-2.0 ("Copyright (c) 2026 Quirewise contributors"). The optional `ImageIr` target is source added in the same repository (`include/quirewise/image/image_ir.h`, `src/ir/image_ir.c`) and is covered by that repository's Apache-2.0 `LICENSE`. |
+| `libraries/quirewise-pixel` (Pixel 1.0.0, ABI 1) | `LICENSE`: Apache-2.0. |
+| `libraries/quirewise-png` | `LICENSE`: Apache-2.0. |
+| `libraries/quirewise-core`, `quirewise-types`, `quirewise-deflate` (inspected transitive packages) | Each has an Apache-2.0 `LICENSE`. |
+| `libraries/quirewise-ir` (IR prototype 0.1.0, ABI 1) | `LICENSE`: Apache-2.0 ("Copyright (c) 2026 Quirewise contributors"). Its prototype status and unverified platform matrix remain as documented. |
 
 ### Quirewise IR licensing note
 
 This SDK links `Quirewise::Ir`, uses its QWIR/QWB codecs and therefore depends
-on that MIT-licensed prototype. The reviewed native dependency set is
-MIT-compatible; third-party assets and other repositories retain their own
+on that Apache-2.0-licensed prototype. The reviewed native dependency set is
+Apache-2.0-compatible; third-party assets and other repositories retain their own
 licenses. A tagged release and external distribution still require the
 reviewed Check release gate and evidence.
 

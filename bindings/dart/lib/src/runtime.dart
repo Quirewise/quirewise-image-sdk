@@ -170,6 +170,7 @@ final class ImageInstance {
 
 /// The Dart contract interface: an open image runtime.
 abstract interface class QuirewiseImage {
+  Future<ImagePreview> openPreview(Uint8List encoded, {int cacheBytes = 0});
   Future<ImageProject> openBytes(Uint8List encoded);
   Future<ImageProject> fromRgba(Raster pixels);
   Future<ImageProject> openIr(Uint8List bytes, IrEncoding encoding);
@@ -267,6 +268,10 @@ abstract interface class ImageSnapshot {
 
   /// Renders straight RGBA8, top-down, tightly packed, no row padding.
   Future<Raster> render();
+
+  /// Copies only placements intersecting the requested canvas rectangle.
+  Future<Raster> renderRegion({required int x, required int y,
+      required int width, required int height});
 
   /// Encodes the rendered canvas.  PNG is lossless static 8-bit RGBA;
   /// ImageOutput.jpeg is lossy and allowed only when every rendered pixel is
@@ -398,6 +403,16 @@ class QuirewiseImageRuntime implements QuirewiseImage {
     if (_closed) {
       throw ImageSdkError.closed(operation, 'the image runtime');
     }
+  }
+
+  /// Opens an indexed, read-only preview without decoding a default frame.
+  /// Cache size is in decoded bytes. Zero disables retention.
+  @override
+  Future<ImagePreview> openPreview(Uint8List encoded, {int cacheBytes = 0}) async {
+    _ensureOpen('openPreview');
+    RangeError.checkNotNegative(cacheBytes, 'cacheBytes');
+    final (handle, count) = _native.openPreview(encoded, cacheBytes);
+    return ImagePreview._(this, handle, count);
   }
 
   @override
@@ -679,6 +694,14 @@ class _QwiImageSnapshot implements ImageSnapshot {
   }
 
   @override
+  Future<Raster> renderRegion({required int x, required int y,
+      required int width, required int height}) async {
+    _ensureUsable('snapshot.renderRegion');
+    _checkRect(x, y, width, height);
+    return _runtime._native.renderRegion(_native, x, y, width, height);
+  }
+
+  @override
   Future<Raster> render() async {
     _ensureUsable('snapshot.render');
     final ({int width, int height, Uint8List rgba}) raster =
@@ -722,5 +745,53 @@ class _QwiImageSnapshot implements ImageSnapshot {
     if (pointer != null) {
       _runtime._native.snapshotRelease(pointer);
     }
+  }
+}
+
+void _checkRect(int x, int y, int width, int height) {
+  RangeError.checkValueInInterval(x, 0, 0xffffffff, 'x');
+  RangeError.checkValueInInterval(y, 0, 0xffffffff, 'y');
+  RangeError.checkValueInInterval(width, 1, 0xffffffff, 'width');
+  RangeError.checkValueInInterval(height, 1, 0xffffffff, 'height');
+}
+
+/// An indexed preview of display frames, pages, or a composite and its layers.
+/// Each returned raster is an independent Dart copy. Closing the runtime also
+/// frees any remaining previews. Calls execute on the current isolate.
+final class ImagePreview {
+  ImagePreview._(this._runtime, this._handle, this.count);
+
+  final QuirewiseImageRuntime _runtime;
+  final Pointer<QwiPreview> _handle;
+  final int count;
+  bool _closed = false;
+
+  bool get isClosed => _closed || _runtime.isClosed;
+
+  void _check(int index) {
+    if (isClosed) throw ImageSdkError.closed('preview', 'the image preview');
+    RangeError.checkValueInInterval(index, 0, count - 1, 'index');
+  }
+
+  /// Omit the rectangle to read the entire selected image.
+  Future<Raster> read(int index, {({int x, int y, int width, int height})? region}) async {
+    _check(index);
+    if (region == null) {
+      return _runtime._native.previewRead(_handle, index, 0, 0, 0, 0);
+    }
+    _checkRect(region.x, region.y, region.width, region.height);
+    return _runtime._native.previewRead(
+        _handle, index, region.x, region.y, region.width, region.height);
+  }
+
+  /// A missing loop field is null. Zero means infinite playback.
+  Future<({int delayMs, int? loops})> timing(int index) async {
+    _check(index);
+    return _runtime._native.previewTiming(_handle, index);
+  }
+
+  Future<void> close() async {
+    if (!isClosed) _runtime._native.releasePreview(_handle);
+    _closed = true;
   }
 }

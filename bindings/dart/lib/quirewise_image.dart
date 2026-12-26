@@ -36,8 +36,9 @@
 ///    [ImageSnapshot.diagnostics] returns [SnapshotDiagnostics];
 ///    [QuirewiseImageRuntime.encodeDiagnostics] returns [EncodeDiagnostics].
 ///
-/// Still outside ABI 1: animation, colour management, blending/interpolation
-/// filters, redo, cancellation, custom allocators and worker-isolate offload.
+/// Still outside ABI 1: animation editing, colour management, blending/interpolation
+/// filters and redo. Dart previews run on the calling isolate. Concurrent
+/// cancellation of a running read is available in native C only.
 library;
 
 export 'src/contract_check.dart' show verifySharedImage;
@@ -55,6 +56,7 @@ export 'src/runtime.dart'
         ImageInstance,
         ImageOperation,
         ImageOutput,
+        ImagePreview,
         ImageProject,
         ImageSnapshot,
         ImageSource,

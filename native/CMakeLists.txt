@@ -36,6 +36,7 @@ set(QWI_SOURCES
     src/qwi_core.c
     src/qwi_project.c
     src/qwi_output.c
+    src/qwi_preview.c
     src/qwi_ir.c)
 
 add_library(quirewise_image_sdk ${QWI_LIBRARY_TYPE} ${QWI_SOURCES})

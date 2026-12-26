@@ -54,7 +54,8 @@ QwiStatus qwi__last_status(void);
 typedef enum QwiHandleKind {
     QWI_HANDLE_PROJECT = 1,
     QWI_HANDLE_SNAPSHOT = 2,
-    QWI_HANDLE_BUFFER = 3
+    QWI_HANDLE_BUFFER = 3,
+    QWI_HANDLE_PREVIEW = 4
 } QwiHandleKind;
 
 /*
@@ -176,6 +177,7 @@ void *qwi__resolve_handle(const void *handle, QwiHandleKind kind);
 void qwi__release_handle(void *handle, QwiHandleKind kind);
 
 /* Payload destructors, called by qwi__release_handle / context release. */
+void qwi__preview_payload_free(void *payload);
 void qwi__project_payload_free(QwiProjectObj *project);
 void qwi__snapshot_payload_free(QwiSnapshotObj *snapshot);
 void qwi__buffer_payload_free(QwiBufferObj *buffer);

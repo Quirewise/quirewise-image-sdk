@@ -111,23 +111,24 @@
  *     overflow rules are documented at each prototype.
  *   - qwi_snapshot_diagnostics and qwi_encode_diagnostics expose source
  *     provenance/orientation/opacity and output lossy/opaque/metadata facts.
- * Animation, colour management, blending, interpolation filters, tone
- * mapping and progressive cancellation remain outside ABI 1.  Rendering stays
+ * Animation editing, colour management, blending, interpolation filters, tone
+ * mapping and progressive editing remain outside ABI 1.  Rendering stays
  * a byte copy; only qwi_scale resamples, with nearest-neighbour sampling.
  *
  * ---------------------------------------------------------------------------
  * Handles, ownership and lifetimes
  * ---------------------------------------------------------------------------
  *
- * QwiContext, QwiProject, QwiSnapshot and QwiBuffer are opaque handles.  The
+ * QwiContext, QwiProject, QwiSnapshot, QwiPreview and QwiBuffer are opaque handles.  The
  * library allocates them; callers never allocate, inspect or free their
  * internals and never pass a handle to another library.
  *
  *   - Contexts: create once with qwi_context_create(), release with
  *     qwi_context_release().  A context is not internally synchronized: do
  *     not call entry points for the same context concurrently from several
- *     threads.  The per-thread last-error record is separate from that rule.
- *     qwi_context_release() also frees every project, snapshot and buffer
+ *     threads. qwi_preview_cancel may interrupt a read on another thread.
+ *     The per-thread last-error record is separate from that rule.
+ *     qwi_context_release() also frees every project, snapshot, preview and buffer
  *     still attached to the context; handles must never be used after their
  *     context is released (they are not valid in any context).  Releasing
  *     NULL is a no-op; releasing the same non-NULL context twice is not
@@ -150,7 +151,8 @@
  *     output counts become 0.  Callers may pass previously zeroed outputs
  *     without cleaning up first.  On QWI_OK, ownership of a returned handle
  *     passes to the caller (release it with the matching *_release).
- *   - Inputs are borrowed for the duration of the call only.  qwi_from_rgba,
+ *   - Except for the positional source in qwi_preview_open_rows, inputs are
+ *     borrowed for the duration of the call only. qwi_from_rgba,
  *     qwi_open_bytes and qwi_open_ir copy everything they retain, so the
  *     caller may overwrite or free input buffers as soon as the call returns.
  *
@@ -319,8 +321,9 @@ typedef enum QwiStatus {
     QWI_E_STATE = 10,           /* operation not valid in the current state (undo.empty) */
     QWI_E_NOT_FOUND = 11,       /* unknown instance id */
     QWI_E_OUT_OF_RANGE = 12,    /* numeric argument outside its valid domain */
-    QWI_E_FIDELITY = 13         /* a lossy/limiting target cannot preserve the data
+    QWI_E_FIDELITY = 13,        /* a lossy/limiting target cannot preserve the data
                                  * (JPEG export of non-opaque pixels); nothing written */
+    QWI_E_CANCELLED = 14
 } QwiStatus;
 
 /* Coarse stable failure family.  Values 1..11 match the Dart binding's
@@ -332,12 +335,12 @@ typedef enum QwiErrorCategory {
     QWI_ERROR_UNSUPPORTED = 3,
     QWI_ERROR_OUT_OF_RANGE = 4,
     QWI_ERROR_TOO_LARGE = 5,
-    QWI_ERROR_CANCELLED = 6,     /* reserved in ABI 1: no asynchronous cancel */
+    QWI_ERROR_CANCELLED = 6,     /* preview operation cancelled */
     QWI_ERROR_CLOSED = 7,
     QWI_ERROR_MISSING_DIALECT = 8,
     QWI_ERROR_FIDELITY_LOSS = 9, /* opaque-only target refused a lossy rewrite:
                                   * JPEG export of non-opaque pixels (QWI_E_FIDELITY) */
-    QWI_ERROR_IO = 10,           /* reserved: this in-memory API performs no file I/O */
+    QWI_ERROR_IO = 10,           /* short positional read */
     QWI_ERROR_INTERNAL = 11,
     QWI_ERROR_INVALID_ARGUMENT = 12,
     QWI_ERROR_MEMORY = 13,
@@ -885,6 +888,65 @@ typedef struct QwiBufferInfo {
  * *out_buffer is NULL on failure.  The snapshot is not modified.
  */
 QWI_API QwiStatus qwi_render(const QwiSnapshot *snapshot, QwiBuffer **out_buffer);
+
+/* Render only a nonempty rectangle inside the canvas. Optional copied_bytes
+ * counts actual RGBA placement copies, including overdraw, excluding clearing. */
+QWI_API QwiStatus qwi_render_region(const QwiSnapshot *snapshot, uint32_t x, uint32_t y,
+                                    uint32_t width, uint32_t height, uint64_t *copied_bytes,
+                                    QwiBuffer **out_buffer);
+
+/* Read-only previews are context-owned like projects. Indexes follow Image:
+ * GIF/APNG/animated WebP display frames, TIFF pages, PSD composite at zero
+ * followed by layers. Encoded input is copied once. Opening counts entries,
+ * decoding only on read. A miss decodes the selected image (including any
+ * required animation dependencies); a hit copies just the requested region.
+ * Zero cache bytes disables retention. Cache limits cover pixel payloads only.
+ * A preview does not certify lossless editability or original precision.
+ * Encoded previews use Image pixels. RGB and gray results are expanded
+ * with A=255. RGBA bytes retain the codec's alpha convention. GIF screens
+ * can be flattened against a background. */
+typedef struct QwiPreview QwiPreview;
+/* source_bytes is logical size. read_bytes counts the encoded copy at
+ * open or actual positional input, never internal codec scans. decoded_bytes
+ * counts returned native rasters, copied_bytes counts published RGBA output.
+ * All counters are local to the handle. Up to 16 resident decoded images. */
+typedef struct QwiPreviewStats {
+    uint64_t source_bytes, read_bytes, decoded_bytes, copied_bytes;
+    uint64_t decodes, hits, evictions, cache_bytes, peak_cache_bytes, entries;
+} QwiPreviewStats;
+
+QWI_API QwiStatus qwi_preview_open(QwiContext *context, const uint8_t *bytes, size_t size,
+                                   uint64_t cache_bytes, QwiPreview **out_preview,
+                                   size_t *out_count);
+/* Fork an encoded preview into another context before dispatching work.
+ * Input and currently resident frames are shared by immutable reference.
+ * Each handle has its own LRU order, byte budget, counters and cancellation.
+ * No simultaneous access to either context during the fork. Thereafter one
+ * context per thread can read, evict and release independently. Borrowed row
+ * sources cannot be shared. A new handle starts with the source budget. */
+QWI_API QwiStatus qwi_preview_share(const QwiPreview *preview, QwiContext *target,
+                                    QwiPreview **out_preview);
+/* A random-access source of tightly packed top-down RGBA8 pixels. The caller
+ * keeps the source stable and alive through release. Return the byte count
+ * supplied. A short read fails the entire operation. No reentrant operations
+ * except cancel. This source has one index, no decoder and no raster cache. */
+typedef size_t (*QwiReadAt)(void *user, uint64_t offset, uint8_t *dst, size_t size);
+QWI_API QwiStatus qwi_preview_open_rows(QwiContext *context, uint32_t width, uint32_t height,
+                                        QwiReadAt read_at, void *user, QwiPreview **out_preview);
+/* All-zero rectangle requests the complete selected image. Other rectangles
+ * must be nonempty and in bounds. A returned buffer survives preview release. */
+QWI_API QwiStatus qwi_preview_read(QwiPreview *preview, size_t index, uint32_t x, uint32_t y,
+                                   uint32_t width, uint32_t height, QwiBuffer **out_buffer);
+QWI_API QwiStatus qwi_preview_timing(const QwiPreview *preview, size_t index,
+                                     uint32_t *delay_ms, uint32_t *loops, int *has_loop);
+QWI_API QwiStatus qwi_preview_stats(const QwiPreview *preview, QwiPreviewStats *out_stats,
+                                    size_t stats_size);
+QWI_API QwiStatus qwi_preview_set_budget(QwiPreview *preview, uint64_t cache_bytes);
+/* Only cancel may run concurrently with read. Keep the handle alive until
+ * both return. Cancellation is sticky until reset on the owning thread. */
+QWI_API void qwi_preview_cancel(QwiPreview *preview);
+QWI_API void qwi_preview_reset_cancel(QwiPreview *preview);
+QWI_API void qwi_preview_release(QwiPreview *preview);
 
 /* Targets accepted by qwi_encode(). */
 typedef enum QwiOutputFormat {
