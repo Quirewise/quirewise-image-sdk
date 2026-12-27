@@ -137,9 +137,10 @@ are searched when those objects load their own dependencies, so
 `dlopen`/`DynamicLibrary.open` of the installed `.so` works without the
 embedding process setting `LD_LIBRARY_PATH`. (Verified with the installed
 external C/C++ consumers and a ctypes `dlopen` with the environment variable
-unset.) This embeds absolute dependency directories; relocating the install to
-a machine with different dependency paths requires rebuilding or setting the
-library path.
+unset.) All entries use `$ORIGIN`. Configure the final SDK prefix
+before building. Relocation preserves lookup when the relative layout is
+unchanged. If only the SDK moves, place the matching libraries beside it or
+configure the process library search path.
 
 ## Layout gate and ABI change policy
 

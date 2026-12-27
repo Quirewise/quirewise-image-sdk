@@ -83,8 +83,8 @@ build_variant() {
         "${link_flags[@]}" \
         -DCMAKE_PREFIX_PATH="$prefix;$deps_pp" > "$WORK/$variant-consumer-configure.log" 2>&1 || { tail -30 "$WORK/$variant-consumer-configure.log"; return 1; }
     cmake --build "$consumer" -j"$JOBS" > "$WORK/$variant-consumer-build.log" 2>&1 || { tail -40 "$WORK/$variant-consumer-build.log"; return 1; }
-    "$consumer/qwi_external_c"
-    "$consumer/qwi_external_cpp"
+    env -u LD_LIBRARY_PATH "$consumer/qwi_external_c"
+    env -u LD_LIBRARY_PATH "$consumer/qwi_external_cpp"
 
     if [ "$shared" = "ON" ]; then
         local so
@@ -105,7 +105,18 @@ build_variant() {
         readelf -d "$so" | grep NEEDED | tee "$WORK/shared-needed.txt"
         if readelf -d "$so" | grep NEEDED | grep -Eiq 'pdf|qwv|quirewise-cli'; then echo "FORBIDDEN dependency"; return 1; fi
         echo "-- rpath --"
-        readelf -d "$so" | grep -Ei 'rpath|runpath' || true
+        local paths entry
+        paths="$(readelf -d "$so" | sed -n 's/.*(RPATH).*\[\(.*\)\].*/\1/p')"
+        echo "$paths"
+        [ -n "$paths" ] || die "missing DT_RPATH"
+        local -a entries
+        IFS=: read -ra entries <<< "$paths"
+        for entry in "${entries[@]}"; do
+            case "$entry" in
+                '$ORIGIN'|'$ORIGIN/'*) ;;
+                *) die "unexpected runtime search directory: $entry" ;;
+            esac
+        done
     fi
     echo "== $variant OK =="
 }
