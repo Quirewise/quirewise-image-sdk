@@ -60,7 +60,18 @@ function(qwi_register_c_test name)
         target_compile_options(${name} PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
     endif()
     add_test(NAME ${name} COMMAND ${name})
-    if(QWI_TEST_ENVIRONMENT)
+    if(WIN32 AND QUIREWISE_IMAGE_SDK_BUILD_SHARED)
+        # Tests and the SDK DLL are built in separate directories. Prefer
+        # this configuration's SDK even if another version is on PATH.
+        if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
+            set_tests_properties(${name} PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:Quirewise::ImageSdk>")
+        else()
+            string(REPLACE ";" "\\;" _qwi_path "$ENV{PATH}")
+            set_tests_properties(${name} PROPERTIES ENVIRONMENT
+                "PATH=$<TARGET_FILE_DIR:Quirewise::ImageSdk>\\;${_qwi_path}")
+        endif()
+    elseif(QWI_TEST_ENVIRONMENT)
         set_tests_properties(${name} PROPERTIES ENVIRONMENT "${QWI_TEST_ENVIRONMENT}")
     endif()
 endfunction()
