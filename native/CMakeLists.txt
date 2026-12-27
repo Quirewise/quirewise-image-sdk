@@ -78,14 +78,11 @@ if(QUIREWISE_IMAGE_SDK_BUILD_SHARED)
             VERSION "${PROJECT_VERSION}"
             SOVERSION 1
             INSTALL_RPATH "$ORIGIN"
-            INSTALL_RPATH_USE_LINK_PATH TRUE)
+            INSTALL_RPATH_USE_LINK_PATH FALSE)
         target_link_options(quirewise_image_sdk PRIVATE
             "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/quirewise_image_sdk.map"
-            # Emit DT_RPATH (not DT_RUNPATH) so the dependency directories of
-            # the installed Image/ImageIr/IR/Pixel shared objects are also
-            # searched when those objects load their own dependencies.  This
-            # keeps `dlopen`/DynamicLibrary.open of the installed SDK working
-            # without requiring the embedding process to set LD_LIBRARY_PATH.
+            # Resolve the runtime closure beside the installed SDK. Keep
+            # build-machine prefixes out of the installed library.
             "-Wl,--disable-new-dtags")
     endif()
 endif()
