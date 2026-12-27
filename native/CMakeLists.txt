@@ -96,7 +96,12 @@ if(QUIREWISE_IMAGE_SDK_BUILD_SHARED)
                 endif()
                 get_filename_component(_qwi_dir "${_qwi_file}" DIRECTORY)
                 file(RELATIVE_PATH _qwi_rel "${CMAKE_INSTALL_FULL_LIBDIR}" "${_qwi_dir}")
-                if(_qwi_rel AND NOT IS_ABSOLUTE "${_qwi_rel}")
+                # Crossing the filesystem root would effectively record
+                # the entire build-host path (e.g. a default system
+                # prefix and a dependency in a private staging directory).
+                string(REGEX REPLACE "^([.][.]/)+" "" _qwi_tail "${_qwi_rel}")
+                if(_qwi_rel AND NOT IS_ABSOLUTE "${_qwi_rel}"
+                   AND NOT "/${_qwi_tail}" STREQUAL "${_qwi_dir}")
                     list(APPEND _qwi_rpath "$ORIGIN/${_qwi_rel}")
                 endif()
             endforeach()

@@ -59,7 +59,7 @@ build_variant() {
             [ -n "$dep" ] && rpath_link_dirs="$rpath_link_dirs:$dep/lib"
         done
         IFS="$old_ifs"
-        link_flags=("-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,$rpath_link_dirs")
+        link_flags=("-DCMAKE_EXE_LINKER_FLAGS=\"-Wl,-rpath-link,$rpath_link_dirs\"")
     fi
     echo
     echo "================ $variant build (shared=$shared) ================"

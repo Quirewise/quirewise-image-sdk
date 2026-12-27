@@ -119,7 +119,10 @@ configure from the same shell. For installed shared consumers, the SDK uses
 `DT_RPATH` with `$ORIGIN` and relative directories for imported Quirewise
 shared libraries. Set `CMAKE_INSTALL_PREFIX` at configure time. Keep the
 relative layout intact when moving the SDK and its dependencies, or put all
-matching libraries in the SDK library directory. Both layouts support
+matching libraries in the SDK library directory. Paths sharing only the
+filesystem root are omitted to avoid embedding the full build-host path.
+For a staged installation, configure the SDK and dependency prefixes under
+the same staging root before running `cmake --install`. Both layouts support
 `dlopen` and `DynamicLibrary.open` with `LD_LIBRARY_PATH` unset. Avoid mixing static and shared prefixes in
 one command.
 
