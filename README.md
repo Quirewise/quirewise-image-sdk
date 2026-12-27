@@ -108,24 +108,25 @@ ctest --test-dir build/linux-static --output-on-failure
 cmake --install build/linux-static --prefix <install-prefix>
 ```
 
-Shared build (one flag change):
+Shared build:
 
 ```bash
 cmake -S . -B build/linux-shared -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="<install-prefix>" \
   -DQUIREWISE_IMAGE_SDK_BUILD_SHARED=ON \
   -DCMAKE_PREFIX_PATH="<image-ir-shared-prefix>;<ir-shared-prefix>;<baseline-image-deps-shared-prefix>"
 cmake --build build/linux-shared --parallel
 ctest --test-dir build/linux-shared --output-on-failure
+cmake --install build/linux-shared
 ```
 
 Both variants install the header, the library, and the CMake package
 `QuirewiseImageSdk` (`find_package(QuirewiseImageSdk CONFIG REQUIRED)`,
-target `Quirewise::ImageSdk`). Shared builds also record dependency library
-directories in `DT_RPATH` (including `$ORIGIN`) so that `dlopen` /
-`DynamicLibrary.open` of the installed `.so` works without requiring the
-embedding process to set `LD_LIBRARY_PATH`; moving the installed library to a
-machine with different dependency paths requires rebuilding or setting the
-library path. Detailed instructions, the external consumer, sanitizer runs and
+target `Quirewise::ImageSdk`). Linux shared builds search `$ORIGIN` and
+relative paths to the imported Quirewise libraries. Set `CMAKE_INSTALL_PREFIX`
+at configure time. Move the entire installation together or place the
+dependencies beside the SDK to keep `dlopen` working without `LD_LIBRARY_PATH`.
+Detailed instructions, the external consumer, sanitizer runs and
 Dart test setup are in [docs/BUILDING.md](docs/BUILDING.md).
 
 ## C API at a glance

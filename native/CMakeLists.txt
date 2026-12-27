@@ -72,17 +72,51 @@ if(QUIREWISE_IMAGE_SDK_BUILD_SHARED)
             target_link_options(quirewise_image_sdk PRIVATE -static)
         endif()
     else()
+        # Preserve the relative installation layout of imported Quirewise
+        # libraries. A source superbuild installs them beside the SDK.
+        set(_qwi_rpath "$ORIGIN")
+        get_property(_qwi_imports DIRECTORY PROPERTY IMPORTED_TARGETS)
+        foreach(_qwi_dep IN LISTS _qwi_imports)
+            if(NOT _qwi_dep MATCHES "^Quirewise::")
+                continue()
+            endif()
+            get_target_property(_qwi_type "${_qwi_dep}" TYPE)
+            if(NOT _qwi_type STREQUAL "SHARED_LIBRARY")
+                continue()
+            endif()
+            get_target_property(_qwi_configs "${_qwi_dep}" IMPORTED_CONFIGURATIONS)
+            set(_qwi_props IMPORTED_LOCATION)
+            foreach(_qwi_config IN LISTS _qwi_configs)
+                list(APPEND _qwi_props "IMPORTED_LOCATION_${_qwi_config}")
+            endforeach()
+            foreach(_qwi_prop IN LISTS _qwi_props)
+                get_target_property(_qwi_file "${_qwi_dep}" "${_qwi_prop}")
+                if(NOT IS_ABSOLUTE "${_qwi_file}")
+                    continue()
+                endif()
+                get_filename_component(_qwi_dir "${_qwi_file}" DIRECTORY)
+                file(RELATIVE_PATH _qwi_rel "${CMAKE_INSTALL_FULL_LIBDIR}" "${_qwi_dir}")
+                # Crossing the filesystem root would effectively record
+                # the entire build-host path (e.g. a default system
+                # prefix and a dependency in a private staging directory).
+                string(REGEX REPLACE "^([.][.]/)+" "" _qwi_tail "${_qwi_rel}")
+                if(_qwi_rel AND NOT IS_ABSOLUTE "${_qwi_rel}"
+                   AND NOT "/${_qwi_tail}" STREQUAL "${_qwi_dir}")
+                    list(APPEND _qwi_rpath "$ORIGIN/${_qwi_rel}")
+                endif()
+            endforeach()
+        endforeach()
+        list(REMOVE_DUPLICATES _qwi_rpath)
         set_target_properties(quirewise_image_sdk PROPERTIES
             C_VISIBILITY_PRESET hidden
             VISIBILITY_INLINES_HIDDEN ON
             VERSION "${PROJECT_VERSION}"
             SOVERSION 1
-            INSTALL_RPATH "$ORIGIN"
+            INSTALL_RPATH "${_qwi_rpath}"
             INSTALL_RPATH_USE_LINK_PATH FALSE)
         target_link_options(quirewise_image_sdk PRIVATE
             "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/quirewise_image_sdk.map"
-            # Resolve the runtime closure beside the installed SDK. Keep
-            # build-machine prefixes out of the installed library.
+            # DT_RPATH also covers indirect dependencies of Image.
             "-Wl,--disable-new-dtags")
     endif()
 endif()

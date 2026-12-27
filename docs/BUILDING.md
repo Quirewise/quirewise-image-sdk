@@ -104,20 +104,26 @@ Shared:
 
 ```bash
 cmake -S . -B build/linux-shared -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="<install-prefix>" \
   -DQUIREWISE_IMAGE_SDK_BUILD_SHARED=ON \
   -DCMAKE_PREFIX_PATH="<image-ir-shared-prefix>;<ir-shared-prefix>;<baseline-shared-prefix>"
 cmake --build build/linux-shared --parallel
 ctest --test-dir build/linux-shared --output-on-failure
-cmake --install build/linux-shared --prefix <install-prefix>
+cmake --install build/linux-shared
 ```
 
 `ctest` on the shared build needs the shared dependencies to be loadable. The
 test targets in `tests/CMakeLists.txt` set the CTest `ENVIRONMENT` with the
 dependency library directories, so plain `ctest --test-dir` works after a
-configure from the same shell. Installed shared consumers do not need that:
-`DT_RPATH` (including `$ORIGIN` and the dependency directories) is set on the
-SDK `.so`, so `dlopen`/`DynamicLibrary.open` of the installed `.so` works
-without `LD_LIBRARY_PATH` (verified). Avoid mixing static and shared prefixes in
+configure from the same shell. For installed shared consumers, the SDK uses
+`DT_RPATH` with `$ORIGIN` and relative directories for imported Quirewise
+shared libraries. Set `CMAKE_INSTALL_PREFIX` at configure time. Keep the
+relative layout intact when moving the SDK and its dependencies, or put all
+matching libraries in the SDK library directory. Paths sharing only the
+filesystem root are omitted to avoid embedding the full build-host path.
+For a staged installation, configure the SDK and dependency prefixes under
+the same staging root before running `cmake --install`. Both layouts support
+`dlopen` and `DynamicLibrary.open` with `LD_LIBRARY_PATH` unset. Avoid mixing static and shared prefixes in
 one command.
 
 ### End-to-end verification script
