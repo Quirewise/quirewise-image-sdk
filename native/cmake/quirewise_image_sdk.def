@@ -56,8 +56,11 @@ EXPORTS
     qwi_source_share
     qwi_source_thumbnail
     qwi_context_set_budget
+    qwi_context_set_memory_budget
+    qwi_context_memory_usage
     qwi_view_create
     qwi_view_estimate
+    qwi_view_path
     qwi_view_release
     qwi_view_render
     qwi_context_accounting
@@ -85,3 +88,6 @@ EXPORTS
     qwi_timeline_frame
     qwi_timeline_at
     qwi_timeline_seek_index
+    qwi_source_open_path
+    qwi_source_open_file
+    qwi_source_reader_stats

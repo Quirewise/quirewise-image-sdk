@@ -3,7 +3,7 @@
 A small pure-Dart package (`examples/dart`) that uses the `quirewise_image`
 FFI package to edit image projects from the command line and to teach the SDK
 through six runnable lessons. No Flutter, no plugins, no code generation.
-It targets native SDK 0.3.0 / ABI 1 (M6 complete: editor plus M6 browse/view/
+It targets native SDK 0.4.0 / ABI 1 (M7 streaming: editor plus M6 browse/view/
 async-cache/timeline examples).
 
 ```
@@ -132,6 +132,47 @@ replayed, 1 on manifest/load error, 2 on usage error.
 See `docs/DART_INTEGRATION.md` §8 for the async session model, generation
 rules, cache/revision keys, cancellation granularity and accounting.
 
+### M7 large-image replay additions
+
+The same tool replays the M7 large-image flow.  `open_file` opens a browse
+source by path through the native positional reader (`openInputFile`): no
+host preload, no whole-file copy and no Dart callback on executor threads.
+`path`/`estimate` record the `qwi_view_path` and `view.estimate` planning
+records, `memory_usage` records `qwi_context_memory_usage`, `reader_stats`
+samples the native reader counters, `cancel_and_await` cancels a job and
+waits for its terminal outcome (recording `cancel_confirm_ms`),
+`set_memory_budget`/`set_budget` tighten limits in-run, and `sleep` is a
+deterministic delay.
+
+Manifest options: `cacheBudget` omitted = auto (reader-backed views use the
+native default internal cache), `0` = strict zero retention, `> 0` = explicit
+session cache byte cap (recommended: `33554432`, counted inside the total
+budget).  `budget.totalBytes` sets the total session budget after load;
+`budget.source`/`decoded`/`working`/`output`/`cache`/`liveJobs` set
+`ImageBudget` caps.  `accountingEveryStep: true` appends memory usage,
+accounting and cache stats to every step.
+
+Every report step carries `ms`, `timer_max_gap_ms` (largest caller-isolate
+timer gap observed during the step), `rss_bytes` (`ProcessInfo.currentRss`)
+and, for read-producing steps, the native reader delta since the previous
+sample (`reader`: calls/bytes/requested/max request/offset range).  A
+delivered `await` records `rgba_sha256`, cache flags, byte counters and
+optionally `dump: "file.rgba"`; `expect_error` (a code string or
+`{"code":...,"detail":...}`) and `expect_outcome` turn matching negatives into
+passing steps.  The report adds `process` (RSS before the session, after
+session load, at exit, max) and a summary with `cache_mode`, `budget_bytes`,
+`max_rss_bytes`, `max_native_total_peak` and reader totals.
+
+```bash
+# S-PNG324, 1920x1080 viewport, 256x256 tiles, explicit 32 MiB cache
+dart run bin/qwi_browse_workload.dart --lib "$QWI_LIBRARY" \
+  --manifest "$MANIFEST" \
+  --out out/spng324_default.json
+```
+
+Set `MANIFEST` to the path of a local workload JSON file using the fields
+above. Input paths must point to files available on the host.
+
 ## M6-4 timeline / frame walker
 
 `qwi_frames` walks an animated source through its `ImageTimeline`
@@ -255,7 +296,7 @@ dart run bin/qwi_editor.dart --lib "$QWI_LIBRARY" \
 `edited.qwir`, `edited.qwb`, `flat-2x1.png` and `undone-2x1.png`, and prints
 `PASS` lines for sharing, selective rebinding, both IR encodings, PNG
 flattening, undo/old-snapshot immutability, ending with
-`demo: OK (ABI 1, 0.3.0)`.
+`demo: OK (ABI 1, 0.4.0)`.
 
 ## Lessons
 
@@ -289,7 +330,7 @@ skipped with a printed note. Every lesson prints `PASS ...` lines and ends with
   on such input duplicates that single instance to the right, doubling the canvas
   width. IR input keeps its instances, sharing and ids; `--gray` names an
   existing instance.
-* The ABI 1 / 0.3.0 feature set is exposed: straight RGBA8, static 8-bit PNG,
+* The ABI 1 / 0.4.0 feature set is exposed: straight RGBA8, static 8-bit PNG,
   JPEG import, opaque-only deterministic lossy JPEG export, QWIR/QWB projects,
   immutable snapshots, duplicate, grayscale, undo, whole-canvas crop/rotate/
   scale, render, lossless PNG encode. Not available in this editor API: JPEG

@@ -11,7 +11,7 @@ const int qwiAbiVersion = 1;
 const String qwiLibraryId = 'quirewise_image_sdk';
 
 /// Version of the Dart package; the native release version is read at load.
-const String qwiPackageVersion = '0.3.0';
+const String qwiPackageVersion = '0.4.0';
 
 /// Public structure sizes on a 64-bit target (LP64 / LLP64).  The binding
 /// refuses to load on any platform where its Dart FFI sizes differ, and passes
@@ -127,6 +127,15 @@ const int qwiViewFlagPostCrop = 1 << 1;
 const int qwiViewFlagFromCache = 1 << 2;
 const int qwiViewFlagOrientationApplied = 1 << 3;
 const int qwiViewFlagScaled = 1 << 4;
+
+// M7 decode paths reported by qwi_view_path (QwiViewPath.path).
+const int qwiViewPathFullDecode = 1;
+const int qwiViewPathNativeRegion = 2;
+const int qwiViewPathSequentialScan = 3;
+
+// M7 QwiViewOptions.flags bit: do not create the native default internal
+// cache for a reader-backed view when no explicit cache is attached.
+const int qwiViewOptionNoDefaultCache = 1 << 0;
 
 // QwiViewRequest.flags (M6-3): only accepted by qwi_executor_submit with
 // prefetch enabled.  0 means a current request.

@@ -280,9 +280,9 @@ typedef struct QwiBuffer QwiBuffer;
 #define QWI_ABI_VERSION 1u
 
 #define QWI_VERSION_MAJOR 0
-#define QWI_VERSION_MINOR 3
+#define QWI_VERSION_MINOR 4
 #define QWI_VERSION_PATCH 0
-#define QWI_VERSION_STRING "0.3.0"
+#define QWI_VERSION_STRING "0.4.0"
 
 /* Stable identity of this native library (not a path, not a package name). */
 #define QWI_LIBRARY_ID "quirewise_image_sdk"
@@ -358,7 +358,7 @@ QWI_API unsigned int qwi_abi_version(void);
  * library.  Never NULL, never freed. */
 QWI_API const char *qwi_abi_library_id(void);
 
-/* Release version of the linked library ("0.3.0"), never NULL, never freed. */
+/* Release version of the linked library ("0.4.0"), never NULL, never freed. */
 QWI_API const char *qwi_version_string(void);
 
 /* Size and alignment of every public value structure that crosses the ABI.

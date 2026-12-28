@@ -90,17 +90,17 @@ build_variant() {
         local so
         so="$(ls "$prefix"/lib/libquirewise_image_sdk.so 2>/dev/null | head -1 || true)"
         [ -n "$so" ] || { echo "cannot find shared library under $prefix/lib"; return 1; }
-        echo "-- exports (must be exactly 85 qwi_* symbols, nothing else) --"
+        echo "-- exports (must be exactly 91 qwi_* symbols, nothing else) --"
         nm -D --defined-only "$so" | awk '$2 ~ /^[TDBR]$/ {print $3}' | sort > "$WORK/shared-exports.txt"
         wc -l < "$WORK/shared-exports.txt"
         if grep -Ev '^qwi_' "$WORK/shared-exports.txt" | grep -q .; then
             echo "non-qwi exports found:"; grep -Ev '^qwi_' "$WORK/shared-exports.txt"; return 1
         fi
-        [ "$(wc -l < "$WORK/shared-exports.txt")" = "85" ] || { echo "expected 85 exports"; return 1; }
+        [ "$(wc -l < "$WORK/shared-exports.txt")" = "91" ] || { echo "expected 91 exports"; return 1; }
         awk '/^[[:space:]]+qwi_/ {sub(/\r$/, "", $1); print $1}' \
             "$REPO_ROOT/native/cmake/quirewise_image_sdk.def" | sort > "$WORK/expected-exports.txt"
         diff -u "$WORK/expected-exports.txt" "$WORK/shared-exports.txt"
-        echo "exports: 85, matching the Windows declaration"
+        echo "exports: 91, matching the Windows declaration"
         echo "-- direct NEEDED --"
         readelf -d "$so" | grep NEEDED | tee "$WORK/shared-needed.txt"
         if readelf -d "$so" | grep NEEDED | grep -Eiq 'pdf|qwv|quirewise-cli'; then echo "FORBIDDEN dependency"; return 1; fi

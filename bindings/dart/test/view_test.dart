@@ -38,8 +38,12 @@ int maxAbsDiff(Uint8List a, Uint8List b) {
   return m;
 }
 
-/// The frozen view geometry (qwi_browse.h / docs/DART_INTEGRATION.md) applied
-/// to display RGBA8 pixels.  [originXPx] is floor(origin_q32 / 2^32).
+  /// The M7 frozen zoom sampling applied to display RGBA8 pixels:
+  /// dst dims sw=round(dw*num/den), sh=round(dh*num/den); source index
+  /// min(dw-1, floor((2*sx+1)*dw/(2*sw))) (equivalently with sh for y).
+  /// This is the canonical rounded-dst mapping that u6 uses for both the
+  /// streaming path and the full-frame fallback (D v2 fit references use the
+  /// same integer rule).  [originXPx] is floor(origin_q32 / 2^32).
 ({int width, int height, Uint8List rgba}) expectedView(
   Uint8List display,
   int dw,
@@ -65,11 +69,11 @@ int maxAbsDiff(Uint8List a, Uint8List b) {
   for (int oy = 0; oy < th; oy++) {
     final int sy = originYPx + tileY + oy;
     if (sy < 0 || sy >= sh) continue; // transparent black
-    final int dy = math.min(dh - 1, ((2 * sy + 1) * den) ~/ (2 * num));
+    final int dy = math.min(dh - 1, ((2 * sy + 1) * dh) ~/ (2 * sh));
     for (int ox = 0; ox < tw; ox++) {
       final int sx = originXPx + tileX + ox;
       if (sx < 0 || sx >= sw) continue;
-      final int dx = math.min(dw - 1, ((2 * sx + 1) * den) ~/ (2 * num));
+      final int dx = math.min(dw - 1, ((2 * sx + 1) * dw) ~/ (2 * sw));
       final int d = (oy * tw + ox) * 4;
       out.setRange(d, d + 4, display, (dy * dw + dx) * 4);
     }

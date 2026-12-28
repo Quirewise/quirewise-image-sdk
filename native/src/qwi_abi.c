@@ -81,6 +81,12 @@ static const QwiCapability qwi_capability_table[] = {
     { "probe.locatable",
       "Open a source from a positional QwiReadAt reader with bounded reads and requested/read "
       "counters" },
+    { "probe.locatable.file",
+      "M7: open a positional source directly from a UTF-8 file path (native handle, thread-safe "
+      "positional reads; no host callback on worker threads) with handle-local read counters" },
+    { "reader.stats",
+      "M7: qwi_source_reader_stats: handle-local calls, requested/read bytes, max request, "
+      "min offset, max end and short-read counts; optional reset" },
     { "thumbnail",
       "Produce a fit-down RGBA8 thumbnail (NEAREST, no upscale) with truthful source, "
       "orientation and limitation facts" },
@@ -90,8 +96,16 @@ static const QwiCapability qwi_capability_table[] = {
     { "format.capabilities",
       "Static per-format capability records for the formats verified by this build" },
     { "view",
-      "Read-only viewport/tile rendering from a full-frame decoded raster (decode-then-crop; "
-      "POST_CROP only, no native region decoder)" },
+      "Read-only viewport/tile rendering; M7 reader-backed sources stream natively "
+      "(sequential scan or random region as the codec reports) and unsupported layouts use a "
+      "budget-accounted full-decode fallback reported truthfully" },
+    { "view.path",
+      "M7: qwi_view_path reports the path a request would take (full decode / native region / "
+      "sequential scan), fallback reason and planned bytes without allocating or decoding" },
+    { "view.cache.default",
+      "M7: reader-backed views created with cache == NULL use an SDK-internal output cache "
+      "bounded by min(32 MiB, total/4), charged to the session total; disable with "
+      "QWI_VIEW_OPTION_NO_DEFAULT_CACHE or an explicit cache with max_bytes 0" },
     { "view.scale",
       "Rational-scale view mapping with nearest-neighbour sampling" },
     { "view.estimate",
@@ -99,7 +113,12 @@ static const QwiCapability qwi_capability_table[] = {
     { "view.orientation",
       "View orientation policy: display-orientation apply or stored raster" },
     { "budget.set",
-      "Context budget caps for source, decoded, working, output, cache and live jobs" },
+      "Context budget caps for source, decoded, working, output, cache and live jobs; M7 "
+      "browse defaults are separate from editing limits for reader sources" },
+    { "memory.budget",
+      "M7: qwi_context_set_memory_budget/qwi_context_memory_usage: unified session total budget "
+      "(default 256 MiB) reserved before every allocation, with live/peak per category and "
+      "in-flight/pending-release reservations" },
     { "executor",
       "Worker-pool executor with asynchronous view jobs: submit, poll, wait, result, drain and release" },
     { "job.cancel",
@@ -109,9 +128,13 @@ static const QwiCapability qwi_capability_table[] = {
     { "prefetch",
       "Lowest-priority prefetch submits (QWI_VIEW_REQUEST_PREFETCH) and qwi_executor_set_prefetch; queued prefetch is cancelled eagerly by a current request" },
     { "cache",
-      "Bounded LRU cache of rendered view outputs keyed by content tag, revision, frame, orientation, colour, scale, viewport/tile and origins; FROM_CACHE is truthful; invalidation and stats" },
+      "Bounded LRU cache of rendered view outputs keyed by source identity (content tag for "
+      "bytes, per-open identity for positional sources), revision, frame, orientation, colour, "
+      "scale, viewport/tile and origins; FROM_CACHE is truthful; invalidation and stats" },
     { "accounting",
-      "qwi_context_accounting: per-category live/peak bytes and decode/copy/cache counters; codec scratch is explicitly unknown" },
+      "qwi_context_accounting: per-category live/peak bytes and decode/copy/cache counters; "
+      "codec scratch is exact for streaming paths and flagged unknown once an unobservable "
+      "full-frame fallback has run" },
     { "context.shutdown",
       "qwi_context_shutdown: refuses all new work (context.closed), cancels and drains jobs up to a timeout; repeatable" },
     { "timeline",

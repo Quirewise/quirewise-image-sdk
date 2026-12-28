@@ -10,7 +10,11 @@ import/export (explicit opaque-only rule), right-angle rotation, cropping,
 rational nearest-neighbour scaling, and loss/metadata/orientation/opacity
 diagnostics.
 
-Version **0.3.0** is the **M6 read-only browse** release on ABI 1: source
+Version **0.4.0** adds positional file reads, indexed PNG browsing, streaming regions,
+session memory budgets and cancellation. ABI 1 now exposes 91 symbols and 45 capability IDs.
+See [the changelog](CHANGELOG.md) for format limits and fallback behavior.
+
+Version **0.3.0** was the **M6 read-only browse** release on ABI 1: source
 probing and frame facts, thumbnails, viewport rendering with estimate and
 budget, an asynchronous executor (jobs, cancel, generation/stale, prefetch),
 an output-tile cache, accounting, context shutdown, and a host-clocked
@@ -73,17 +77,13 @@ out-of-scope list are in [docs/CAPABILITIES.md](docs/CAPABILITIES.md).
 Use [read-only previews](docs/PREVIEW.md) for indexed reads. The editing
 entry points retain their original input and fidelity rules.
 
-M6 read-only browse (0.3.0) is on the same ABI major 1: **85 exports** and
-**40 capability ids**; statuses 15 `QWI_E_STALE` and 16 `QWI_E_TIMEOUT` are
-appended.  Honest limits of the shipped product: view output is POST_CROP only
-(no native region decode for the rendered tile); job cancellation is
-cooperative at decoder cancel polls; the cache holds rendered output tiles
-only (no decoded-raster cache) and reader-backed sources are never cached;
-codec scratch bytes are unaccounted (SCRATCH_UNKNOWN, UINT64_MAX); TIFF RGBA
-ExtraSamples=2 straight alpha is exact but ExtraSamples=1 associated alpha is
-still flattened and flagged; colour is unmanaged (codec samples, no ICC gamma).
-See [docs/CAPABILITIES.md](docs/CAPABILITIES.md), [docs/API.md](docs/API.md)
-sections 11-14, and [docs/VERIFICATION.md](docs/VERIFICATION.md).
+For large images, use `qwi_source_open_path` or `qwi_source_open_readat` and
+inspect `qwi_view_path` before rendering. Supported layouts use streaming
+regions. Other layouts may decode a full frame within the session budget.
+Reader-backed views use a bounded output cache by default. The default
+session budget is 256 MiB. ICC and gamma conversion are unavailable.
+See [the ABI guide](docs/ABI.md) for compatibility and [the verification
+record](docs/VERIFICATION.md) for tested configurations.
 
 The editor excludes JPEG export of non-opaque canvases, JPEG precision other than
 8-bit, PNG animation / multi-frame decode, 16-bit or other non-8-bit PNG,

@@ -14,9 +14,7 @@
  * display dimensions after orientation and qwi_source_thumbnail() applies it
  * when QWI_ORIENTATION_APPLY is selected (the default).
  *
- * ---------------------------------------------------------------------------
  * Content model
- * ---------------------------------------------------------------------------
  *
  * QwiSource is an opaque, context-owned handle to immutable encoded input
  * (qwi_source_open_bytes copies the bytes unless QWI_SOURCE_OPEN_BORROW is
@@ -40,9 +38,7 @@
  * flattened pixels.  Without that option the flattening is reported through
  * QwiThumbnailInfo.limitations; it is never hidden.
  *
- * ---------------------------------------------------------------------------
  * Probe / classification
- * ---------------------------------------------------------------------------
  *
  * qwi_probe_bytes() classifies content without decoding pixels and returns
  * QWI_OK for every classification (the result is QwiSourceInfo.detect):
@@ -83,9 +79,7 @@
  * qwi_source_share() the new handle has its own counters starting at zero and
  * the shared input (if it was already parsed) is not read again.
  *
- * ---------------------------------------------------------------------------
  * Frames, pages, layers and covers
- * ---------------------------------------------------------------------------
  *
  * Frame indexes are the SDK's addressable index space 0 .. frame_count-1.
  * QwiFrameInfo.kind says what an index is.  A default image that is a
@@ -113,9 +107,7 @@
  * An index >= frame_count is rejected with QWI_E_OUT_OF_RANGE and detail
  * "frame.index".
  *
- * ---------------------------------------------------------------------------
  * Thumbnails
- * ---------------------------------------------------------------------------
  *
  * qwi_source_thumbnail() returns a new QwiBuffer (QWI_BUFFER_RGBA8, owned by
  * the context like every other buffer) and fills QwiThumbnailInfo.  The
@@ -144,9 +136,7 @@
  * QWI_E_OUT_OF_RANGE ("frame.index").  Unsupported interpolation/colour
  * policy/orientation policy values are QWI_E_INVALID_ARGUMENT ("argument.enum").
  *
- * ---------------------------------------------------------------------------
  * Ownership, lifetime and threads
- * ---------------------------------------------------------------------------
  *
  * Like previews, QwiSource handles are context-owned: qwi_source_release()
  * is idempotent, NULL is a no-op, a released handle returns QWI_E_CLOSED
@@ -165,9 +155,7 @@
  * points for the same context concurrently.  QwiSource handles live in one
  * context (except shared copies in their own target context).
  *
- * ---------------------------------------------------------------------------
  * Structures and ABI gate
- * ---------------------------------------------------------------------------
  *
  * Every new structure starts with uint32_t struct_size; uint32_t version; and
  * reserved fields that must be zero.  Callers set struct_size to
@@ -287,7 +275,9 @@ typedef enum QwiThumbSource {
 #define QWI_OP_ORIENTATION (1u << 4)      /* EXIF orientation transform is available */
 #define QWI_OP_REDUCED_SCALE (1u << 5)    /* codec reduced-scale decode is available */
 #define QWI_OP_EMBEDDED_THUMB (1u << 6)   /* an embedded thumbnail item exists */
-#define QWI_OP_REGION_NATIVE (1u << 7)    /* native region decode: never set in M6-1 */
+#define QWI_OP_REGION_NATIVE (1u << 7)    /* M7: a codec-native region/stream path may exist;
+                                           * per-request availability is reported by
+                                           * qwi_view_path (path/fallback), never guessed */
 
 /* QwiSourceInfo.flags: facts about this input. */
 #define QWI_SOURCE_FLAG_ANIMATED (1u << 0)
@@ -520,11 +510,98 @@ QWI_API QwiStatus qwi_source_open_bytes(QwiContext *context, const uint8_t *byte
 /* Open a source from a positional reader of total_size logical bytes.  The
  * callback is never called for bytes beyond total_size (see the reader rules
  * at the top of this header).  options may be NULL; only BORROW is rejected
- * for reader-backed sources (use the default). */
+ * for reader-backed sources (use the default).
+ *
+ * M7 limits: the file size is checked BEFORE any callback against the
+ * effective browse source cap = min(explicit QwiContextOptions.
+ * max_encoded_bytes, explicit QwiBudget.max_source_bytes,
+ * QWI_BROWSE_DEFAULT_MAX_SOURCE_BYTES = 1 TiB); an unset default
+ * max_encoded_bytes does NOT gate positional browsing.  Too large ->
+ * QWI_E_LIMIT, category TOO_LARGE, detail "budget.source".  Source geometry
+ * (width, height, pixel count) is NOT checked here: reader-backed streaming
+ * browse is allowed for images far above the editing max_dimension/
+ * max_pixels.  A reader holds no file bytes in the session; only metadata.
+ * Every reader call is counted per handle (see qwi_source_reader_stats). */
 QWI_API QwiStatus qwi_source_open_readat(QwiContext *context, uint64_t total_size,
                                          QwiReadAt read_at, void *user,
                                          const QwiSourceOptions *options,
                                          QwiSource **out_source);
+
+/* M7: open a source directly from a UTF-8 file path.  The native library owns
+ * the file handle and performs every positional read itself, on any thread:
+ * Windows CreateFileW + ReadFile with an OVERLAPPED offset, Linux
+ * open(O_CLOEXEC) + pread (EINTR retried).  No caller callback is invoked, so
+ * an executor worker or a Dart worker isolate can drive reads safely.  The
+ * source is reader-backed: it can be used by views/executors, is not
+ * shareable, carries its own source identity and handle-local read counters,
+ * and is closed when the source (and every view/job holding it) is released
+ * or the context is released.  The file size is checked against the effective
+ * browse source cap before any read; the file contents are NOT charged to the
+ * session unless a fallback materialises them.  Errors:
+ *   NULL arguments -> QWI_E_INVALID_ARGUMENT "argument.null"
+ *   open/stat failure -> QWI_E_NOT_FOUND "input.open_file"
+ *   empty file -> QWI_E_CORRUPT "input.empty"
+ *   too large -> QWI_E_LIMIT "budget.source"
+ * qwi_source_open_file() is an equivalent alias. */
+QWI_API QwiStatus qwi_source_open_path(QwiContext *context, const char *utf8_path,
+                                       const QwiSourceOptions *options,
+                                       QwiSource **out_source);
+QWI_API QwiStatus qwi_source_open_file(QwiContext *context, const char *utf8_path,
+                                       const QwiSourceOptions *options,
+                                       QwiSource **out_source);
+
+/* M7 handle-local reader traffic facts.  calls counts reader callback
+ * invocations (for open_readat: host callbacks; for open_path: the native
+ * file reads; an owned/borrowed byte source has no reader traffic).
+ * bytes_requested/bytes_read mirror QwiSourceInfo.requested_bytes/read_bytes.
+ * max_request is the largest single request length, min_offset the smallest
+ * requested offset (UINT64_MAX when calls == 0), max_end the largest
+ * offset+length requested, short_reads the callbacks that supplied fewer
+ * bytes than requested.  flags and reserved words are 0.  Every read the
+ * source performs (including open-time header/directory parsing) is counted.
+ * qwi_source_reader_stats(..., reset != 0) returns the snapshot first and
+ * then resets all of these counters (and the info requested/read bytes). */
+/* M7 POSIX read-ahead: while a sequential PNG stream decode runs on an
+ * SDK-owned qwi_source_open_path/open_file source, the SDK may start a background
+ * 8 MiB read-ahead ring (stop+joined before the decode returns).  During that
+ * window the counters report REAL FILE I/O: each background chunk or
+ * synchronous pread is one call with its requested/supplied bytes and range
+ * (bytes_read == bytes_requested for successful reads); ring hits are not
+ * additional I/O and are not counted again.  Because read-ahead may run up to
+ * 8 MiB past the bytes the decoder consumed, bytes_read can exceed the
+ * decoder's logical request total by at most that ring.  Outside the window
+ * (open/probe/plan/fallback, custom qwi_source_open_readat readers, Windows)
+ * the counters keep the callback-call meaning above.  Prefetch is skipped
+ * (synchronous pread) when the 9 MiB ring reservation cannot be admitted
+ * from the session total budget, so tight-budget paths are not refused or
+ * made more expensive by it. */
+typedef struct QwiReaderStats {
+    uint32_t struct_size;
+    uint32_t version;
+    uint32_t flags;
+    uint32_t reserved0;
+    uint64_t calls;
+    uint64_t bytes_requested;
+    uint64_t bytes_read;
+    uint64_t max_request;
+    uint64_t min_offset;
+    uint64_t max_end;
+    uint64_t short_reads;
+    uint64_t reserved[4];
+} QwiReaderStats;
+
+#define QWI_READER_STATS_INIT                                                              \
+    {                                                                                      \
+        (uint32_t)sizeof(QwiReaderStats), (uint32_t)QWI_BROWSE_API_VERSION, 0u, 0u,        \
+            UINT64_C(0), UINT64_C(0), UINT64_C(0), UINT64_C(0), UINT64_C(0), UINT64_C(0),  \
+            UINT64_C(0),                                                                   \
+        {                                                                                  \
+            UINT64_C(0), UINT64_C(0), UINT64_C(0), UINT64_C(0)                             \
+        }                                                                                  \
+    }
+
+QWI_API QwiStatus qwi_source_reader_stats(const QwiSource *source, QwiReaderStats *out_stats,
+                                          int reset);
 
 /* Release a source (NULL/already released are no-ops).  Buffers already
  * returned remain valid until their own release or context release. */
@@ -565,10 +642,9 @@ QWI_API QwiStatus qwi_format_capabilities(const char *format, QwiFormatCaps *out
 /* M6-2 view: read-only viewport / tile / rational-scale rendering           */
 /* ========================================================================= */
 
-/* QwiViewResult.flags and QwiViewCost.flags.   NATIVE_REGION and FROM_CACHE
- * are never set in this revision (no codec region path, no cache). */
+/* QwiViewResult.flags and QwiViewCost.flags. */
 #define QWI_VIEW_FLAG_NATIVE_REGION       (1u << 0)
-#define QWI_VIEW_FLAG_POST_CROP           (1u << 1)  /* always set: full decode, then crop/scale */
+#define QWI_VIEW_FLAG_POST_CROP           (1u << 1)  /* full decode, then crop/scale (fallback) */
 #define QWI_VIEW_FLAG_FROM_CACHE          (1u << 2)
 #define QWI_VIEW_FLAG_ORIENTATION_APPLIED (1u << 3)  /* an EXIF transform actually ran for this render */
 #define QWI_VIEW_FLAG_SCALED              (1u << 4)  /* scaled dims differ from display dims */
@@ -585,8 +661,9 @@ typedef struct QwiCache QwiCache;
 /* orientation: QWI_ORIENTATION_APPLY (1) maps display-orientation pixels
  * (dw,dh); QWI_ORIENTATION_STORED maps the stored raster without EXIF
  * rotation (for a JPEG whose EXIF would apply: stored_width/height).
- * colour_policy must be QWI_COLOUR_CODEC_RGBA8 (1).  flags and reserved0 must
- * be zero.  QWI_VIEW_FLAG_ORIENTATION_APPLIED is reported only when an
+ * colour_policy must be QWI_COLOUR_CODEC_RGBA8 (1).  flags may be 0 or
+ * QWI_VIEW_OPTION_NO_DEFAULT_CACHE (M7); other bits are rejected and
+ * reserved0 must be zero.  QWI_VIEW_FLAG_ORIENTATION_APPLIED is reported only when an
  * orientation transform actually ran: identity orientation, decoders that
  * already returned upright pixels and STORED never set it.
  *
@@ -607,6 +684,14 @@ typedef struct QwiViewOptions {
     QwiCache *cache;         /* M6-3: optional cache; NULL = no cache */
     uint64_t revision;       /* M6-3: caller revision/token in the cache key */
 } QwiViewOptions;
+
+/* M7 QwiViewOptions.flags bit.  Reader-backed (positional) views created with
+ * cache == NULL and this bit clear use an SDK-internal output cache bounded by
+ * min(32 MiB, total budget / 4), accounted in QWI_ACCT_CACHE and the session
+ * total.  Set this bit to disable that default and retain nothing (the
+ * pre-M7 "cache NULL = no retention" behaviour).  Byte-source views never
+ * create an internal cache. */
+#define QWI_VIEW_OPTION_NO_DEFAULT_CACHE (1u << 0)
 
 #define QWI_VIEW_OPTIONS_INIT { (uint32_t)sizeof(QwiViewOptions), (uint32_t)QWI_BROWSE_API_VERSION, \
     (uint32_t)QWI_ORIENTATION_APPLY, (uint32_t)QWI_COLOUR_CODEC_RGBA8, 0u, 0u, NULL, UINT64_C(0) }
@@ -637,9 +722,16 @@ typedef struct QwiViewOptions {
  * Output tile pixel (ox,oy) is viewport pixel (vx,vy)=(tile_x+ox,tile_y+oy):
  *   sx = floor(origin_x_q32 / 2^32) + vx, likewise sy;
  *   if 0<=sx<sw && 0<=sy<sh:
- *       dx = min(dw-1, floor((2*sx+1)*den / (2*num))), likewise dy;
+ *       dx = min(dw-1, floor((2*sx+1)*dw / (2*sw))),
+ *       dy = min(dh-1, floor((2*sy+1)*dh / (2*sh)));
  *       pixel = display RGBA8 pixel (dx,dy)
  *   else pixel = transparent black (0,0,0,0).
+ * The denominator is the rounded scaled dimension (sw/sh), not the requested
+ * rational den/num; this is the canonical v2 mapping, identical to the
+ * thumbnail rule and the codec sampling=2 (rational-scale) rule.  For exact
+ * integer scaled dimensions it equals den/num; for non-integer ratios it
+ * follows the rounded target size.  Fallback (full-frame decode then scale),
+ * native stream and cached window paths all use this same mapping.
  * A tile result equals the matching crop of the whole-viewport render
  * byte-for-byte.  Output is tight top-down straight RGBA8 (QWI_BUFFER_RGBA8);
  * width/height are the resolved tile dims.  Checked 64-bit arithmetic. */
@@ -665,14 +757,27 @@ typedef struct QwiViewRequest {
     0u, 0u, 0u, 0u, 0u, 0u, 1u, 1u, 0, 0, 0u, 0u, { 0u, 0u } }
 
 /* Filled by qwi_view_render (out_result is optional; cleared on failure).
- * width/height are the resolved tile dims.  flags: QWI_VIEW_FLAG_POST_CROP
- * always; QWI_VIEW_FLAG_SCALED when sw/sh differ from dw/dh;
- * QWI_VIEW_FLAG_ORIENTATION_APPLIED only when an orientation transform
- * actually ran.  NATIVE_REGION/FROM_CACHE are never set.  generation is
- * bumped by 1 on every qwi_view_render call made on the view (M6-3 seeding).
- * decoded_bytes = full-frame codec raster bytes actually decoded;
- * working_bytes = RGBA8 display raster (dw*dh*4) staged for the mapping;
- * output_bytes = tile_w*tile_h*4 returned; cache_bytes = 0 (no cache). */
+ * width/height are the resolved tile dims.  flags:
+ *   QWI_VIEW_FLAG_NATIVE_REGION  a codec-native stream path produced the
+ *                                pixels (path 2 random region or path 3
+ *                                sequential scan); POST_CROP is clear;
+ *   QWI_VIEW_FLAG_POST_CROP      a full-frame decode then crop/scale ran
+ *                                (fallback, path 1);
+ *   QWI_VIEW_FLAG_SCALED         sw/sh differ from dw/dh;
+ *   QWI_VIEW_FLAG_ORIENTATION_APPLIED  an orientation transform actually ran;
+ *   QWI_VIEW_FLAG_FROM_CACHE     the returned tile came from an output cache
+ *                                entry (decoded_bytes = 0, working_bytes = 0).
+ * generation is bumped by 1 on every current qwi_view_render/submit call.
+ * decoded_bytes = full-frame codec raster bytes actually decoded (0 on a
+ * native stream and on a cache hit); working_bytes = per-call working bytes
+ * used by this render (0 on a cache hit; the session/index bytes that stay
+ * resident between calls are visible in qwi_context_memory_usage.working_live
+ * and in QwiViewPath/QwiViewCost.working_bytes); output_bytes =
+ * tile_w*tile_h*4 returned; cache_bytes = bytes read from or stored into the
+ * output cache by this call (0 when nothing was retained).  An M7 render may
+ * also populate a larger cache window than the requested tile; that
+ * opportunistic retention is charged to QWI_ACCT_CACHE and never changes the
+ * returned output_bytes. */
 typedef struct QwiViewResult {
     uint32_t struct_size;
     uint32_t version;
@@ -692,11 +797,16 @@ typedef struct QwiViewResult {
     0u, 0u, 0u, 0u, { 0u, 0u }, 0u, 0u, 0u, 0u, 0u }
 
 /* Filled by qwi_view_estimate without allocating pixels or decoding.  It
- * reports the same geometry and the same required bytes a render would use;
- * flags are the path/geometry flags that render would report.  decoded_width/
- * decoded_height are the full-frame decode raster dims (stored dims);
- * display_width/height are the view display dims after the orientation
- * policy; scaled_width/height are sw,sh; output_width/height the tile. */
+ * reports the geometry and the required bytes a cold render needs.  For a
+ * reader-backed source with a native stream this working_bytes includes the
+ * persistent stream session/index reservation (session_bytes +
+ * index_limit_bytes from qwi_view_path/plan) plus the per-call working set;
+ * a render may opportunistically cache a larger window, which is charged to
+ * the cache budget on top of the values here.  flags are the path/geometry
+ * flags that render would report.  decoded_width/decoded_height are the
+ * full-frame decode raster dims (stored dims); display_width/height are the
+ * view display dims after the orientation policy; scaled_width/height are
+ * sw,sh; output_width/height the tile. */
 typedef struct QwiViewCost {
     uint32_t struct_size;
     uint32_t version;
@@ -720,13 +830,63 @@ typedef struct QwiViewCost {
 #define QWI_VIEW_COST_INIT { (uint32_t)sizeof(QwiViewCost), (uint32_t)QWI_BROWSE_API_VERSION, \
     0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, { 0u, 0u }, 0u, 0u, 0u, 0u }
 
-/* Context budget caps (0 = default/inherit):
- *   max_source_bytes   default: context max_encoded_bytes
- *   max_decoded_bytes  default: context max_pixels * 4
- *   max_working_bytes  default: context max_pixels * 4
- *   max_output_bytes   default: context max_pixels * 4
- *   max_cache_bytes    default: 0 = no retention (hard ceiling max_pixels*4)
+/* M7: describe the decode path a view request would use without allocating
+ * pixels or reading the source.  path matches QwImagePixelsRegionPath
+ * (1 full decode then crop, 2 random native region, 3 sequential scan
+ * retaining only the target).  fallback is 0 when the path is available,
+ * otherwise a QwImagePixelsStreamFallback reason code (1 format/layout not
+ * natively streamable, 2 interlaced, 3 frame kind, 4 orientation, 5/6 budget,
+ * 7 unsupported).  When fallback != 0 the query reports the bounded
+ * full-decode cost that a render would attempt, and a render refuses before
+ * any allocation/read if that fallback cannot fit the total session budget.
+ * native_region is 1 only for path 2.  working_bytes is the total working
+ * reservation (session/index + per-call) and output_bytes the returned tile;
+ * scan_rows is the expected source-row scan (warm value when the stream index
+ * is already populated).  No silent full-frame fallback is hidden: the query
+ * and the render agree on path/fallback. */
+typedef struct QwiViewPath {
+    uint32_t struct_size;
+    uint32_t version;
+    uint32_t path;
+    uint32_t fallback;
+    uint32_t native_region;
+    uint32_t reserved0;
+    uint64_t working_bytes;
+    uint64_t output_bytes;
+    uint64_t scan_rows;
+    uint64_t reserved64[4];
+} QwiViewPath;
+
+#define QWI_VIEW_PATH_INIT { (uint32_t)sizeof(QwiViewPath), \
+    (uint32_t)QWI_BROWSE_API_VERSION, 0u, 0u, 0u, 0u, 0u, 0u, 0u, \
+    { UINT64_C(0), UINT64_C(0), UINT64_C(0), UINT64_C(0) } }
+
+QWI_API QwiStatus qwi_view_path(const QwiView *view,
+                                const QwiViewRequest *request,
+                                QwiViewPath *out_path);
+
+/* Context budget caps (0 = restore the default/inherit value; a zero field is
+ * NOT a "disabled" value here):
+ *   max_source_bytes   default: context max_encoded_bytes; also tightens the
+ *                      reader-backed browse source cap (open and view)
+ *   max_decoded_bytes  default: context max_pixels * 4 for byte sources; for
+ *                      reader-backed browse the default is the session total
+ *                      budget (M7: browse limits are separate from editing)
+ *   max_working_bytes  default: context max_pixels * 4 (byte); total budget
+ *                      (reader)
+ *   max_output_bytes   default: context max_pixels * 4 (byte); total budget
+ *                      (reader)
+ *   max_cache_bytes    default: 0 = inherit (no explicit cache cap; an
+ *                      internal reader cache is bounded by min(32 MiB,
+ *                      total/4)); hard ceiling max_pixels*4
  *   max_live_jobs      default: 0 = default scheduling (hard ceiling 4096)
+ * A nonzero field above its hard ceiling -> QWI_E_OUT_OF_RANGE and nothing is
+ * changed.  The call is atomic.  For reader-backed sources an explicit
+ * nonzero category cap tightens the browse fallback/working/output limits;
+ * leaving it zero uses the session total budget.  QwiMemoryBudget's
+ * max_total_bytes==0 means "default 256 MiB" (see QwiMemoryBudget); that is
+ * different from a cache's own max_bytes==0 or
+ * QWI_VIEW_OPTION_NO_DEFAULT_CACHE, which mean "retain nothing".
  * qwi_context_set_budget: each field is validated against its hard ceiling -
  * a nonzero value above it -> QWI_E_OUT_OF_RANGE (detail "budget.<category>",
  * category source/decoded/working/output/cache/live_jobs) and nothing is
@@ -750,6 +910,83 @@ typedef struct QwiBudget {
 
 #define QWI_BUDGET_INIT { (uint32_t)sizeof(QwiBudget), (uint32_t)QWI_BROWSE_API_VERSION, \
     0u, 0u, 0u, 0u, 0u, 0u, { 0u, 0u } }
+
+/* M7 total session budget.  The default is 256 MiB of simultaneously live
+ * native bytes (accounted categories plus in-flight reservations); a caller
+ * may tighten it (for example to 128 MiB for the 324 MB PNG replay).  Zero
+ * selects the default.  The total budget covers every session-held byte:
+ * encoded source copies, whole-file materialisation of positional sources
+ * before a fallback decode, decoded rasters, working sets, cached outputs,
+ * returned output buffers, job metadata and all in-flight / pending-release
+ * reservations.  It is admitted before allocation; a request that cannot be
+ * admitted is refused with QWI_E_LIMIT ("budget.total") and the context
+ * reports need/budget/available in the error message. */
+#define QWI_BROWSE_DEFAULT_TOTAL_BYTES (UINT64_C(256) * 1024u * 1024u)
+#define QWI_BROWSE_HARD_MAX_TOTAL_BYTES (UINT64_C(1024) * 1024u * 1024u)
+#define QWI_BROWSE_DEFAULT_MAX_SOURCE_BYTES (UINT64_C(1) << 40)
+
+typedef struct QwiMemoryBudget {
+    uint32_t struct_size;
+    uint32_t version;
+    uint64_t max_total_bytes; /* 0 = QWI_BROWSE_DEFAULT_TOTAL_BYTES */
+    uint32_t reserved[2];
+} QwiMemoryBudget;
+
+#define QWI_MEMORY_BUDGET_INIT { (uint32_t)sizeof(QwiMemoryBudget), \
+    (uint32_t)QWI_BROWSE_API_VERSION, UINT64_C(0), { 0u, 0u } }
+
+QWI_API QwiStatus qwi_context_set_memory_budget(QwiContext *context,
+                                                const QwiMemoryBudget *budget);
+
+#define QWI_MEMORY_USAGE_FLAG_SCRATCH_UNKNOWN (1u << 0)
+
+/* M7 memory usage snapshot.  total_live is the sum of the live per-category
+ * bytes below plus reserved_live (admitted, not yet attached to an object, or
+ * pending release); total_peak is the high-water mark of the same sum.  The
+ * per-category live/peak values mirror qwi_context_accounting().  flags has
+ * QWI_MEMORY_USAGE_FLAG_SCRATCH_UNKNOWN when at least one decode used a codec
+ * path whose internal scratch was not observable (the full-frame fallback);
+ * scratch_peak_bytes is then UINT64_MAX, otherwise the largest exact codec
+ * working set reported by a streaming decode.  The first five fields are the
+ * appended M7 layout; the original 72-byte struct (up to reserved64[2]) is
+ * still accepted as a legacy input, in which case only that prefix is
+ * written. */
+typedef struct QwiMemoryUsage {
+    uint32_t struct_size;
+    uint32_t version;
+    uint32_t flags;            /* QWI_MEMORY_USAGE_FLAG_* */
+    uint32_t reserved0;
+    uint64_t budget_bytes;
+    uint64_t total_live;       /* accounted categories + reserved bytes */
+    uint64_t total_peak;
+    uint64_t reserved_live;    /* admitted but not yet in an accounted object */
+    uint64_t reserved_peak;
+    uint64_t reserved64[2];
+    uint64_t source_live;
+    uint64_t decoded_live;
+    uint64_t working_live;
+    uint64_t cache_live;
+    uint64_t output_live;
+    uint64_t job_live;
+    uint64_t source_peak;
+    uint64_t decoded_peak;
+    uint64_t working_peak;
+    uint64_t cache_peak;
+    uint64_t output_peak;
+    uint64_t job_peak;
+    uint64_t scratch_peak_bytes;
+    uint64_t reserved[2];
+} QwiMemoryUsage;
+
+#define QWI_MEMORY_USAGE_INIT { (uint32_t)sizeof(QwiMemoryUsage), \
+    (uint32_t)QWI_BROWSE_API_VERSION, 0u, 0u, UINT64_C(0), UINT64_C(0), \
+    UINT64_C(0), UINT64_C(0), UINT64_C(0), { UINT64_C(0), UINT64_C(0) }, \
+    UINT64_C(0), UINT64_C(0), UINT64_C(0), UINT64_C(0), UINT64_C(0), UINT64_C(0), \
+    UINT64_C(0), UINT64_C(0), UINT64_C(0), UINT64_C(0), UINT64_C(0), UINT64_C(0), \
+    UINT64_C(0), { UINT64_C(0), UINT64_C(0) } }
+
+QWI_API QwiStatus qwi_context_memory_usage(const QwiContext *context,
+                                          QwiMemoryUsage *out_usage);
 
 /* Set/tighten the context budget caps (see QwiBudget).  NULL/bad header ->
  * QWI_E_INVALID_ARGUMENT / QWI_E_ABI. */
@@ -859,17 +1096,30 @@ typedef struct QwiExecutorOptions {
  * budget 0: cache_bytes = 0.  A cache hit is only served for the identical
  * key; a changed source content digest never matches an old entry.
  *
- * Key: source content identity (QWI_SOURCE_FLAG_CONTENT_TAG_KNOWN tag plus
- * total size) + QwiViewOptions.revision + frame + orientation policy +
- * colour policy + output kind (view tile RGBA8) + scale_num/scale_den +
+ * Key: source identity + QwiViewOptions.revision + frame + orientation policy
+ * + colour policy + output kind (view tile RGBA8) + scale_num/scale_den +
  * viewport_width/height + tile_x/tile_y/tile_width/tile_height +
- * origin_x_q32/origin_y_q32.  Sources without a known content tag
- * (reader-backed) are not cached.  Outputs are immutable and copied on hit;
+ * origin_x_q32/origin_y_q32.  Byte sources use the content tag (all bytes)
+ * plus total size, so identical content opened twice shares entries.
+ * Positional (reader-backed) sources use the unique identity of this open
+ * (a reopened path is a new identity, so a replaced file never hits old
+ * pixels) plus total size and revision; see qwi_source_info().  Outputs are
+ * immutable and copied on hit;
  * entries are never handed out by reference.  Async jobs (current AND
  * prefetch) use this same cache through the view; a prefetch job that finishes
  * populates it so a later current job or render hits.  A cached job result is
  * still subject to the job generation check (qwi_job_result -> QWI_E_STALE
- * when superseded). */
+ * when superseded).  M7: reader-backed views created with cache == NULL and
+ * without QWI_VIEW_OPTION_NO_DEFAULT_CACHE get an SDK-internal cache bounded
+ * by min(32 MiB, total/4), created lazily on first use, owned by the view and
+ * released with it/its context; it is charged to QWI_ACCT_CACHE and the
+ * session total like any explicit cache.  Byte-source views keep the M6
+ * default (cache == NULL means no retention).  A cache whose max_bytes == 0
+ * (or a view with QWI_VIEW_OPTION_NO_DEFAULT_CACHE and no explicit cache)
+ * retains nothing.  Also, M7 may cache a larger scaled window than the
+ * requested tile to serve later pan/zoom requests; entries are always
+ * validated by the key fields above (same source identity/revision/frame/
+ * orientation/colour/scale and covering window region). */
 typedef struct QwiCacheOptions {
     uint32_t struct_size;
     uint32_t version;
@@ -918,7 +1168,9 @@ typedef struct QwiCacheStats {
  *   source        immutable encoded source bytes held by open sources
  *   decoded       codec rasters produced by full-frame decodes (held only
  *                 while a render/job is running)
- *   working       SDK staging raster (display RGBA8) during a view render
+ *   working       per-call SDK staging raster (display RGBA8) during a view
+ *                 render AND the per-view stream session/index bytes (M7,
+ *                 persist while the view is alive; counted in working_live)
  *   cache         bytes retained by all cache objects of the context
  *   output        QwiBuffer bytes returned to the caller (live until released)
  *   job_metadata  QwiJob/executor bookkeeping bytes while a job handle exists
@@ -926,12 +1178,16 @@ typedef struct QwiCacheStats {
  * caches; decode_calls counts full-frame decodes (cache hits do not decode);
  * copy_calls counts pixel copies made by the SDK (cache hit copy, result
  * copy).
- * QWI_ACCOUNTING_FLAG_SCRATCH_UNKNOWN is always set: codec scratch is not
- * observable without an allocator hook (A's peak_scratch_bytes is
- * UINT64_MAX); scratch_peak_bytes is UINT64_MAX when the flag is set.  No
- * "fully bounded memory" claim is made while scratch is unaccounted.  Dart
- * copies are counted separately by the binding and never folded in here.
- * Process RSS/OS cache are not claimed. */
+ * M7 scratch semantics: streaming decodes report their exact working/scratch
+ * bytes, so the flag is CLEAR and scratch_peak_bytes is the largest exact
+ * working set observed once only streaming paths ran.  The flag is SET (and
+ * scratch_peak_bytes = UINT64_MAX) from context creation until the first
+ * exact streaming decode, and permanently after any full-frame fallback
+ * whose codec scratch is not observable.  No "fully bounded memory" claim is
+ * made while the flag is set.  byte-source views and full-frame fallbacks set
+ * it.  Dart copies are counted separately by the binding and never folded in
+ * here.  Process RSS/OS cache are not claimed; mapped pages count toward the
+ * process budget of the acceptance, separately from these native counters. */
 typedef struct QwiAccounting {
     uint32_t struct_size;
     uint32_t version;
@@ -1112,7 +1368,6 @@ QWI_API QwiStatus qwi_cache_invalidate_generation(QwiCache *cache, uint64_t gene
 
 /* ---------------------------------------------------------------------------
  * M6-4: animation timeline (host-owned clock)
- * ---------------------------------------------------------------------------
  *
  * A QwiTimeline is a read-only timing plan over an animated source
  * (APNG, GIF, animated WebP).  The library never runs a clock: the host passes

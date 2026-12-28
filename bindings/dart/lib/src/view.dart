@@ -362,3 +362,145 @@ final class ImageBudget {
       'working: $maxWorkingBytes, output: $maxOutputBytes, cache: $maxCacheBytes, '
       'liveJobs: $maxLiveJobs)';
 }
+
+/// M7 decode-path record for one request (`QwiViewPath`, returned by
+/// `qwi_view_path` through [QuirewiseImageRuntime.viewPath] and
+/// `BrowseView.path`).
+///
+/// This is a planning query only: it reports which path a render would take
+/// and its working/output/scan cost without decoding or allocating pixels.
+/// [path] is one of `qwiViewPathFullDecode` (1, full decode then crop),
+/// `qwiViewPathNativeRegion` (2, random native region) or
+/// `qwiViewPathSequentialScan` (3, sequential scan retaining only the target);
+/// [fallback] is 0 when that path is available, otherwise a reason code and
+/// the render must not silently fall back to a full-frame decode.
+final class ImageViewPath {
+  const ImageViewPath({
+    required this.path,
+    required this.fallback,
+    required this.nativeRegion,
+    required this.workingBytes,
+    required this.outputBytes,
+    required this.scanRows,
+  });
+
+  /// Raw `QwiViewPath.path` value (1 full decode, 2 native region, 3 scan).
+  final int path;
+
+  /// 0 when [path] is available; otherwise a native reason code.
+  final int fallback;
+
+  /// Raw native-region flag word (0/1) reported for the request.
+  final int nativeRegion;
+
+  /// Working bytes the path would need.
+  final int workingBytes;
+
+  /// Output tile bytes the path would produce.
+  final int outputBytes;
+
+  /// Source rows the path is expected to scan (0 when not a scan path).
+  final int scanRows;
+
+  /// True when the reported path is available (no fallback reason).
+  bool get available => fallback == 0;
+
+  /// True for a full decode followed by crop/scale.
+  bool get fullDecode => path == qwiViewPathFullDecode;
+
+  /// True for a random native-region decode.
+  bool get nativeRegionPath => path == qwiViewPathNativeRegion;
+
+  /// True for a sequential scan that retains only the target rows.
+  bool get sequentialScan => path == qwiViewPathSequentialScan;
+
+  @override
+  String toString() =>
+      'ImageViewPath(path: $path, fallback: $fallback, '
+      'workingBytes: $workingBytes, outputBytes: $outputBytes, '
+      'scanRows: $scanRows)';
+}
+
+/// M7 total session memory record (`QwiMemoryUsage`, returned by
+/// `qwi_context_memory_usage` through [QuirewiseImageRuntime.memoryUsage] and
+/// [QuirewiseBrowseSession.memoryUsage]).
+///
+/// [totalLive] counts accounted native categories plus in-flight
+/// reservations; it never exceeds [budgetBytes].  [reservedLive] is the part
+/// admitted but not yet attached to an accounted object.  These are native
+/// bytes only; Dart-side copies and process RSS are separate measurements.
+final class ImageMemoryUsage {
+  const ImageMemoryUsage({
+    required this.flags,
+    required this.budgetBytes,
+    required this.totalLive,
+    required this.totalPeak,
+    required this.reservedLive,
+    required this.reservedPeak,
+    required this.sourceLive,
+    required this.decodedLive,
+    required this.workingLive,
+    required this.cacheLive,
+    required this.outputLive,
+    required this.jobLive,
+    required this.sourcePeak,
+    required this.decodedPeak,
+    required this.workingPeak,
+    required this.cachePeak,
+    required this.outputPeak,
+    required this.jobPeak,
+    required this.scratchPeakBytes,
+  });
+
+  /// Raw `QWI_MEMORY_USAGE_FLAG_*` bits.  Bit 0 (`1`) means at least one
+  /// decode used a codec path whose internal scratch was not observable (the
+  /// full-frame fallback); [scratchPeakBytes] is then sentinel `UINT64_MAX`
+  /// (`0xffffffffffffffff`) and must not be read as a byte count.
+  final int flags;
+
+  /// Effective total session budget in bytes.
+  final int budgetBytes;
+
+  /// Currently live native bytes (accounted + reserved).
+  final int totalLive;
+
+  /// Peak live native bytes observed since the context was created.
+  final int totalPeak;
+
+  /// Admitted but not yet accounted bytes, currently live.
+  final int reservedLive;
+
+  /// Peak in-flight reservation bytes.
+  final int reservedPeak;
+
+  /// Per-category live bytes: source, decoded, working, cache, output and
+  /// job metadata (they sum with [reservedLive] to [totalLive]).
+  final int sourceLive;
+  final int decodedLive;
+  final int workingLive;
+  final int cacheLive;
+  final int outputLive;
+  final int jobLive;
+
+  /// Per-category peak bytes observed since the context was created.
+  final int sourcePeak;
+  final int decodedPeak;
+  final int workingPeak;
+  final int cachePeak;
+  final int outputPeak;
+  final int jobPeak;
+
+  /// Largest codec working set reported by a streaming decode, or the
+  /// sentinel `0xffffffffffffffff` when [scratchUnknown] is true.
+  final int scratchPeakBytes;
+
+  /// True when some decode used an unobservable full-frame scratch path; the
+  /// native total is then not known to be exact (never reported as zero).
+  bool get scratchUnknown => (flags & 1) != 0;
+
+  @override
+  String toString() =>
+      'ImageMemoryUsage(budget: $budgetBytes, live: $totalLive, '
+      'peak: $totalPeak, reservedLive: $reservedLive, '
+      'reservedPeak: $reservedPeak, scratchUnknown: $scratchUnknown)';
+}

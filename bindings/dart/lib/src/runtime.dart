@@ -5,7 +5,7 @@
 // the public Dart contract.  No native pointer is
 // exposed: callers work with Dart strings, records and Uint8List values only.
 //
-// Concurrency/lifetime notes (ABI 1, package 0.3.0):
+// Concurrency/lifetime notes (ABI 1, package 0.4.0):
 //   * The native calls run on the calling isolate and are wrapped in Future
 //     so callers can await them; they are not yet offloaded to a worker
 //     isolate.  Do not call methods of the same runtime concurrently from
@@ -495,6 +495,29 @@ class QuirewiseImageRuntime implements QuirewiseImage {
     }
   }
 
+  /// Opens a read-only browse source from a UTF-8 file path using the native
+  /// path reader (`qwi_source_open_path`, M7).  The native library opens the
+  /// file and reads it positionally on whatever thread the call runs on
+  /// (Windows CreateFileW/OVERLAPPED, Linux pread), so — unlike
+  /// [openInputReadAt], whose Dart callback is isolate-local — a path source
+  /// is safe to render from executor worker threads and in
+  /// [QuirewiseBrowseSession.openInputFile].
+  ///
+  /// The file is closed when the returned [ImageInput] (or the runtime) is
+  /// closed; it is never copied whole and no bytes are preloaded by this
+  /// wrapper.  A missing/unopenable path fails with [ImageFailure.notFound] /
+  /// `input.open_file`; an empty file with [ImageFailure.malformed] /
+  /// `input.empty`; a file above the browse source cap with
+  /// [ImageFailure.tooLarge] / `budget.source`.  Reader counters are available
+  /// from [ImageInput.readerStats].
+  Future<ImageInput> openInputPath(String path) async {
+    _ensureOpen('openInputPath');
+    final Pointer<QwiSource> pointer = _native.sourceOpenPath(path);
+    final ImageInput input = ImageInput._(this, pointer);
+    _inputs.add(input);
+    return input;
+  }
+
   /// Static per-format browse capability record for a canonical format id
   /// (`qwi_format_capabilities`), e.g. "png", "apng", "jpg", "gif", "webp",
   /// "tiff".  Unknown format -> [ImageFailure.notFound] / `format.unknown`.
@@ -522,6 +545,25 @@ class QuirewiseImageRuntime implements QuirewiseImage {
   Future<void> setBudget(ImageBudget budget) async {
     _ensureOpen('setBudget');
     _native.contextSetBudget(budget);
+  }
+
+  /// Sets the total simultaneously-live native-byte budget of this context
+  /// (`qwi_context_set_memory_budget`, M7).
+  ///
+  /// 0 selects the native default (256 MiB); a positive value tightens it, for
+  /// example 128 MiB for the 324 MB PNG replay.  Values above the native hard
+  /// ceiling fail with [ImageFailure.outOfRange] and change nothing.
+  Future<void> setMemoryBudget(int maxTotalBytes) async {
+    _ensureOpen('setMemoryBudget');
+    _native.contextSetMemoryBudget(maxTotalBytes);
+  }
+
+  /// Total session memory record of this context (`qwi_context_memory_usage`,
+  /// M7): effective budget, live/peak admitted bytes and live/peak in-flight
+  /// reservations.  Native bytes only; Dart copies are counted separately.
+  ImageMemoryUsage memoryUsage() {
+    _ensureOpen('memoryUsage');
+    return _native.contextMemoryUsage();
   }
 
   // -------------------------------------------------------------------------
@@ -1053,6 +1095,16 @@ final class ImageInput {
     return _runtime._native.sourceInfo(_native);
   }
 
+  /// Handle-local positional-reader counters (`qwi_source_reader_stats`,
+  /// M7): calls, requested/supplied bytes, largest request, offset range and
+  /// short reads.  With [reset] true the native counters are snapshotted and
+  /// then cleared (the requested/read byte counters in [info] are cleared
+  /// too).  A byte-backed source has no positional reader and reports zeros.
+  Future<ImageReaderStats> readerStats({bool reset = false}) async {
+    _ensureUsable('input.readerStats');
+    return _runtime._native.sourceReaderStats(_native, reset: reset);
+  }
+
   /// Per-index frame/page/layer facts without decoding pixels.  An index
   /// outside `0 .. frameCount-1` fails with [ImageFailure.outOfRange] and
   /// detail `frame.index`.
@@ -1176,6 +1228,7 @@ final class ImageInput {
     ImageOrientationPolicy orientation = ImageOrientationPolicy.apply,
     ImageCache? cache,
     int revision = 0,
+    bool useDefaultCache = true,
   }) async {
     _ensureUsable('input.createView');
     final int orientationCode = switch (orientation) {
@@ -1197,7 +1250,10 @@ final class ImageInput {
     }
     final Pointer<QwiView> pointer =
         _runtime._native.viewCreate(_native,
-            orientation: orientationCode, cache: cachePointer, revision: revision);
+            orientation: orientationCode,
+            cache: cachePointer,
+            revision: revision,
+            flags: useDefaultCache ? 0 : qwiViewOptionNoDefaultCache);
     final ImageView view = ImageView._(_runtime, pointer);
     _runtime._views.add(view);
     return view;
@@ -1484,6 +1540,16 @@ final class ImageView {
     _ensureUsable('view.estimate');
     _validate(request, 'view.estimate');
     return _runtime._native.viewEstimate(_pointer!, request);
+  }
+
+  /// Reports the decode path a render of [request] would take without
+  /// decoding or allocating pixels (`qwi_view_path`, M7).  The result names
+  /// the path (full decode, native region or sequential scan), any fallback
+  /// reason, and the working/output/scan cost.  It is a planning query only.
+  Future<ImageViewPath> path(ImageViewRequest request) async {
+    _ensureUsable('view.path');
+    _validate(request, 'view.path');
+    return _runtime._native.viewPath(_pointer!, request);
   }
 
   /// Renders [request] (whole viewport or one tile) into a Dart-owned RGBA8

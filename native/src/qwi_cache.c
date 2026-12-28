@@ -154,7 +154,7 @@ static void qwi_cache_entry_free_locked(QwiCacheObj *cache, QwiCacheEntry *entry
     } else {
         cache->bytes = 0u;
     }
-    qwi__acct_sub(cache->context, QWI_ACCT_CACHE, (uint64_t)entry->bytes);
+    qwi__memory_free(cache->context, QWI_ACCT_CACHE, (uint64_t)entry->bytes);
     free(entry->pixels);
     free(entry);
 }
@@ -210,8 +210,21 @@ int qwi__cache_lookup(QwiCache *cache_handle, const QwiCacheKey *key, uint8_t **
         qwi__acct_counter(cache->context, QWI_ACCT_CTR_MISS, 1u);
         return 0;
     }
+    /* The returned buffer's bytes must be admitted before the copy is
+     * allocated.  This runs under the cache lock and without eviction
+     * (qwi__cache_evict_one_pressure takes this lock), so the entry cannot be
+     * freed underneath the copy and no lock cycle is possible.  When the
+     * session cannot admit the output the lookup degrades to a miss and the
+     * normal decode path (which may reclaim pressure) decides. */
+    if (qwi__memory_admit_total(cache->context, entry->bytes, 0) != QWI_OK) {
+        cache->misses++;
+        qwi_cache_lock_release(&cache->lock);
+        qwi__acct_counter(cache->context, QWI_ACCT_CTR_MISS, 1u);
+        return 0;
+    }
     copy = (uint8_t *)malloc(entry->bytes > 0u ? entry->bytes : 1u);
     if (copy == NULL) {
+        qwi__memory_unreserve(cache->context, entry->bytes);
         qwi_cache_lock_release(&cache->lock);
         return 0;
     }
@@ -235,7 +248,17 @@ uint64_t qwi__cache_store(QwiCache *cache_handle, const QwiCacheKey *key, const 
     QwiCacheEntry *entry;
     QwiCacheEntry *existing;
 
-    if (cache == NULL) {
+    if (cache == NULL || key == NULL || pixels == NULL) {
+        return 0u;
+    }
+    /* Reserve the retained copy before any cache allocation.  Under pressure
+     * the admission may evict other (invisible LRU) entries of this or another
+     * cache of the session.  A cache that cannot be admitted simply does not
+     * retain the output: the render itself is not failed by cache pressure. */
+    if (qwi__memory_admit_total(cache->context, (uint64_t)bytes, 1) != QWI_OK) {
+        qwi_cache_lock_acquire(&cache->lock);
+        cache->rejected_too_large++;
+        qwi_cache_lock_release(&cache->lock);
         return 0u;
     }
     qwi_cache_lock_acquire(&cache->lock);
@@ -245,12 +268,14 @@ uint64_t qwi__cache_store(QwiCache *cache_handle, const QwiCacheKey *key, const 
     }
     if (limit == 0u) {
         qwi_cache_lock_release(&cache->lock);
+        qwi__memory_unreserve(cache->context, (uint64_t)bytes);
         return 0u;
     }
     if (bytes == 0u || (uint64_t)bytes > limit ||
         (cache->max_entry_bytes != 0u && (uint64_t)bytes > cache->max_entry_bytes)) {
         cache->rejected_too_large++;
         qwi_cache_lock_release(&cache->lock);
+        qwi__memory_unreserve(cache->context, (uint64_t)bytes);
         return 0u;
     }
     hash = qwi_cache_hash_key(key);
@@ -258,6 +283,7 @@ uint64_t qwi__cache_store(QwiCache *cache_handle, const QwiCacheKey *key, const 
     while (existing != NULL) {
         if (existing->hash == hash && memcmp(&existing->key, key, sizeof(*key)) == 0) {
             qwi_cache_lock_release(&cache->lock);
+            qwi__memory_unreserve(cache->context, (uint64_t)bytes);
             return 0u; /* already cached */
         }
         existing = existing->hash_next;
@@ -275,17 +301,20 @@ uint64_t qwi__cache_store(QwiCache *cache_handle, const QwiCacheKey *key, const 
     if (cache->bytes + (uint64_t)bytes > limit) {
         cache->rejected_too_large++;
         qwi_cache_lock_release(&cache->lock);
+        qwi__memory_unreserve(cache->context, (uint64_t)bytes);
         return 0u;
     }
     entry = (QwiCacheEntry *)calloc(1u, sizeof(*entry));
     if (entry == NULL) {
         qwi_cache_lock_release(&cache->lock);
+        qwi__memory_unreserve(cache->context, (uint64_t)bytes);
         return 0u;
     }
     entry->pixels = (uint8_t *)malloc(bytes);
     if (entry->pixels == NULL) {
         free(entry);
         qwi_cache_lock_release(&cache->lock);
+        qwi__memory_unreserve(cache->context, (uint64_t)bytes);
         return 0u;
     }
     memcpy(entry->pixels, pixels, bytes);
@@ -301,9 +330,126 @@ uint64_t qwi__cache_store(QwiCache *cache_handle, const QwiCacheKey *key, const 
         cache->peak_bytes = cache->bytes;
     }
     cache->stores++;
-    qwi__acct_add(cache->context, QWI_ACCT_CACHE, (uint64_t)bytes);
+    qwi__memory_commit(cache->context, QWI_ACCT_CACHE, (uint64_t)bytes);
     qwi_cache_lock_release(&cache->lock);
     return (uint64_t)bytes;
+}
+
+int qwi__cache_lookup_window(QwiCache *cache_handle, const QwiCacheKey *state_key,
+                             int64_t need_x0, int64_t need_y0, int64_t need_x1, int64_t need_y1,
+                             uint8_t **out_pixels, size_t *out_bytes, int64_t *out_window_x,
+                             int64_t *out_window_y, uint32_t *out_window_w,
+                             uint32_t *out_window_h)
+{
+    QwiCacheObj *cache = qwi_cache_obj_from_handle(cache_handle);
+    QwiCacheEntry *entry;
+    QwiCacheEntry *found = NULL;
+    uint8_t *copy;
+    unsigned int bucket;
+
+    *out_pixels = NULL;
+    *out_bytes = 0u;
+    if (cache == NULL || state_key == NULL) {
+        return 0;
+    }
+    qwi_cache_lock_acquire(&cache->lock);
+    for (bucket = 0u; bucket < QWI_CACHE_BUCKETS && found == NULL; ++bucket) {
+        entry = cache->buckets[bucket];
+        while (entry != NULL) {
+            if (entry->key.kind == 3u &&
+                entry->key.content_tag == state_key->content_tag &&
+                entry->key.total_size == state_key->total_size &&
+                entry->key.source_id == state_key->source_id &&
+                entry->key.revision == state_key->revision &&
+                entry->key.frame == state_key->frame &&
+                entry->key.orientation == state_key->orientation &&
+                entry->key.colour_policy == state_key->colour_policy &&
+                entry->key.scale_num == state_key->scale_num &&
+                entry->key.scale_den == state_key->scale_den &&
+                entry->key.origin_x <= need_x0 && entry->key.origin_y <= need_y0 &&
+                (int64_t)entry->key.origin_x + (int64_t)entry->key.viewport_w >= need_x1 &&
+                (int64_t)entry->key.origin_y + (int64_t)entry->key.viewport_h >= need_y1) {
+                found = entry;
+                break;
+            }
+            entry = entry->hash_next;
+        }
+    }
+    if (found == NULL) {
+        cache->misses++;
+        qwi_cache_lock_release(&cache->lock);
+        qwi__acct_counter(cache->context, QWI_ACCT_CTR_MISS, 1u);
+        return 0;
+    }
+    if (qwi__memory_admit_total(cache->context, (uint64_t)found->bytes, 0) != QWI_OK) {
+        cache->misses++;
+        qwi_cache_lock_release(&cache->lock);
+        qwi__acct_counter(cache->context, QWI_ACCT_CTR_MISS, 1u);
+        return 0;
+    }
+    copy = (uint8_t *)malloc(found->bytes > 0u ? found->bytes : 1u);
+    if (copy == NULL) {
+        qwi__memory_unreserve(cache->context, (uint64_t)found->bytes);
+        qwi_cache_lock_release(&cache->lock);
+        return 0;
+    }
+    memcpy(copy, found->pixels, found->bytes);
+    *out_bytes = found->bytes;
+    *out_window_x = found->key.origin_x;
+    *out_window_y = found->key.origin_y;
+    *out_window_w = found->key.viewport_w;
+    *out_window_h = found->key.viewport_h;
+    qwi_cache_lru_unlink(cache, found);
+    qwi_cache_lru_push_front(cache, found);
+    cache->hits++;
+    qwi_cache_lock_release(&cache->lock);
+    qwi__acct_counter(cache->context, QWI_ACCT_CTR_HIT, 1u);
+    *out_pixels = copy;
+    return 1;
+}
+
+uint64_t qwi__cache_evict_one_pressure(QwiCache *cache_handle)
+{
+    QwiCacheObj *cache = qwi_cache_obj_from_handle(cache_handle);
+    QwiCacheEntry *entry;
+    uint64_t freed;
+
+    if (cache == NULL) {
+        return 0u;
+    }
+    qwi_cache_lock_acquire(&cache->lock);
+    entry = cache->lru_tail;
+    if (entry == NULL) {
+        qwi_cache_lock_release(&cache->lock);
+        return 0u;
+    }
+    freed = (uint64_t)entry->bytes;
+    cache->evictions++;
+    qwi__acct_counter(cache->context, QWI_ACCT_CTR_EVICT, 1u);
+    qwi_cache_entry_free_locked(cache, entry);
+    qwi_cache_lock_release(&cache->lock);
+    return freed;
+}
+
+uint64_t qwi__cache_entry_limit(QwiCache *cache_handle)
+{
+    QwiCacheObj *cache = qwi_cache_obj_from_handle(cache_handle);
+    uint64_t limit;
+
+    if (cache == NULL) {
+        return 0u;
+    }
+    qwi_cache_lock_acquire(&cache->lock);
+    limit = cache->max_bytes;
+    if (cache->context->budget_cache_bytes != 0u &&
+        cache->context->budget_cache_bytes < limit) {
+        limit = cache->context->budget_cache_bytes;
+    }
+    if (cache->max_entry_bytes != 0u && cache->max_entry_bytes < limit) {
+        limit = cache->max_entry_bytes;
+    }
+    qwi_cache_lock_release(&cache->lock);
+    return limit;
 }
 
 QwiStatus qwi_cache_create(QwiContext *context, const QwiCacheOptions *options,

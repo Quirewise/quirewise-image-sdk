@@ -31,16 +31,34 @@ import 'view.dart';
 /// `QwiExecutorOptions.worker_count` (native worker threads; 1..64; 1 by
 /// default), [queueDepth] → `queue_depth` (1..4096; 32 by default), [prefetch]
 /// → `prefetch_enabled` (OFF by default), [cacheBudget] → the output cache's
-/// `max_bytes` (0 disables the cache), [maxLiveJobs] → `max_live_jobs`
+/// `max_bytes`, [maxLiveJobs] → `max_live_jobs`
 /// (0 = inherit the context budget / worker+queue default).  The limits are
 /// enforced by the native executor: exceeding a live-jobs/queue cap at submit
 /// is [ImageFailure.tooLarge] / `budget.live_jobs`.
+///
+/// [cacheBudget] distinguishes "not specified" from an explicit zero:
+///  * `null` (the default, `auto`): no explicit session cache is attached to
+///    views; a reader-backed view then uses the native default internal cache
+///    (bounded by the session total budget) so a default session gets hot
+///    cache hits.  Use this (or a positive budget) for normal browsing.
+///  * `0`: strictly zero retention.  An explicit zero-byte cache is attached
+///    and views are created with `QWI_VIEW_OPTION_NO_DEFAULT_CACHE`; nothing is
+///    cached and every render decodes.
+///  * `> 0`: an explicit session output cache with that byte cap is attached
+///    to every view (cache identity includes source id/rev, frame,
+///    orientation, scale, viewport, tile and origin; bump the view revision
+///    when a file is replaced).
+///
+/// Recommended browsing configuration for M7: explicit cache, for example
+/// `cacheBudget: 32 << 20`, so cache statistics are observable.  The same
+/// 32 MiB is counted inside the default 256 MiB / explicit 128 MiB total
+/// session budget.
 final class BrowseSessionOptions {
   const BrowseSessionOptions({
     this.workers = 1,
     this.queueDepth = 32,
     this.prefetch = false,
-    this.cacheBudget = 0,
+    this.cacheBudget,
     this.cacheMaxEntries = 0,
     this.cacheMaxEntryBytes = 0,
     this.maxLiveJobs = 0,
@@ -56,8 +74,10 @@ final class BrowseSessionOptions {
   /// Prefetch submissions allowed (OFF by default).
   final bool prefetch;
 
-  /// Output cache byte cap (0 = cache disabled).
-  final int cacheBudget;
+  /// Output cache byte cap: `null` = auto (no explicit cache; reader-backed
+  /// views use the native default internal cache), `0` = explicitly disabled
+  /// (zero retention), `> 0` = explicit cache byte cap.
+  final int? cacheBudget;
 
   /// Output cache entry-count cap (0 = no count cap).
   final int cacheMaxEntries;
@@ -186,6 +206,13 @@ final class QuirewiseBrowseSession {
         'must be non-negative',
       );
     }
+    if (options.cacheBudget != null && options.cacheBudget! < 0) {
+      throw ArgumentError.value(
+        options.cacheBudget,
+        'cacheBudget',
+        'must be non-negative (null selects auto, 0 disables retention)',
+      );
+    }
     final ReceivePort receive = ReceivePort();
     final ReceivePort errorPort = ReceivePort();
     final ReceivePort exitPort = ReceivePort();
@@ -281,7 +308,7 @@ final class QuirewiseBrowseSession {
   }
 
   void _ensureOpen(String operation) {
-    if (_closed) {
+    if (_closed || _closing) {
       throw ImageSdkError.closed(operation, 'the browse session');
     }
   }
@@ -462,9 +489,50 @@ final class QuirewiseBrowseSession {
     );
   }
 
-  /// Creates a view over [input] in the worker isolate.  The session's output
-  /// cache (configured by [BrowseSessionOptions.cacheBudget]) is attached
-  /// automatically; [revision] is the caller revision/token in the cache key.
+  /// Opens a browse source from a file path inside the worker isolate.
+  ///
+  /// The worker asks the native library to open and positionally read the
+  /// file itself (`qwi_source_open_path`, M7), so only the native calls that
+  /// actually need bytes touch the file: nothing is preloaded into the caller
+  /// isolate, the encoded file is never copied whole, and the main event loop
+  /// is not blocked.  The native reader is safe on executor worker threads
+  /// (no Dart callback is involved), unlike the isolate-local callback of
+  /// `openInputReadAt`.  [path] is a UTF-8 path, absolute or relative to the
+  /// process working directory.  A missing or unopenable path fails with
+  /// [ImageFailure.notFound] / `input.open_file`; an empty file with
+  /// [ImageFailure.malformed] / `input.empty`; a file above the browse source
+  /// cap with [ImageFailure.tooLarge] / `budget.source`.  No handle is left
+  /// open on failure.
+  ///
+  /// The file is closed when the returned input or the session is closed.
+  /// File identity is the open handle; pass a non-zero [revision] to
+  /// [createView] and bump it whenever the file at [path] is replaced (a
+  /// reader-backed source has no content tag, so it is never cached by
+  /// content).
+  ///
+  /// Per-call reader counters are available from [BrowseInput.readerStats].
+  Future<BrowseInput> openInputFile(String path) async {
+    _ensureOpen('session.openInputFile');
+    final Object? value = await _request(
+      'openFile',
+      <String, Object?>{'path': path},
+    );
+    final Map<Object?, Object?> v = value as Map<Object?, Object?>;
+    return BrowseInput._(
+      this,
+      v['id'] as int,
+      _decodeSourceInfo(v['info'] as Map),
+    );
+  }
+
+  /// Creates a view over [input] in the worker isolate.
+  ///
+  /// With an explicit [BrowseSessionOptions.cacheBudget] (0 = zero retention,
+  /// > 0 = that byte cap) the session output cache is attached automatically;
+  /// in the default auto mode (`cacheBudget` null) no explicit cache is
+  /// attached and the native default internal cache applies to reader-backed
+  /// sources.  [revision] is the caller revision/token in the cache key; bump
+  /// it whenever the file at a reader-backed path is replaced.
   Future<BrowseView> createView(
     BrowseInput input, {
     ImageOrientationPolicy orientation = ImageOrientationPolicy.apply,
@@ -519,6 +587,36 @@ final class QuirewiseBrowseSession {
       'cache': budget.maxCacheBytes,
       'liveJobs': budget.maxLiveJobs,
     });
+  }
+
+  /// Sets the total simultaneously-live native-byte budget of the worker's
+  /// context (`qwi_context_set_memory_budget`, M7).
+  ///
+  /// 0 selects the native default (256 MiB); a positive value tightens it,
+  /// for example 128 MiB for the 324 MB PNG replay.  A value above the native
+  /// hard ceiling fails with [ImageFailure.outOfRange] and changes nothing.
+  Future<void> setMemoryBudget(int maxTotalBytes) async {
+    _ensureOpen('session.setMemoryBudget');
+    if (maxTotalBytes < 0) {
+      throw ArgumentError.value(
+        maxTotalBytes,
+        'maxTotalBytes',
+        'must be non-negative (0 selects the native default)',
+      );
+    }
+    await _request('setMemoryBudget', <String, Object?>{
+      'maxTotalBytes': maxTotalBytes,
+    });
+  }
+
+  /// Total session memory record of the worker's context
+  /// (`qwi_context_memory_usage`, M7): effective budget, live/peak admitted
+  /// bytes and live/peak in-flight reservations.
+  Future<ImageMemoryUsage> memoryUsage() async {
+    _ensureOpen('session.memoryUsage');
+    return _decodeMemoryUsage(
+      await _request('memoryUsage', <String, Object?>{}) as Map,
+    );
   }
 
   /// Per-context native accounting from the worker's context.
@@ -801,6 +899,31 @@ final class BrowseInput {
       }
     }
   }
+
+  /// Handle-local positional-reader counters of this input
+  /// (`qwi_source_reader_stats`, M7), read in the worker.
+  ///
+  /// The native library reads a path source itself (see
+  /// [QuirewiseBrowseSession.openInputFile]); these counters are the native
+  /// handle-local counts of reader calls, requested/supplied bytes, largest
+  /// request, offset range and short reads, including the open-time header /
+  /// directory reads.  With [reset] true the snapshot is taken and the native
+  /// counters (and the requested/read bytes in [refreshInfo]) are cleared.
+  /// A byte-backed input opened with [QuirewiseBrowseSession.openInput] has no
+  /// positional reader and reports zero calls.
+  Future<ImageReaderStats> readerStats({bool reset = false}) async {
+    _session._ensureOpen('input.readerStats');
+    if (isClosed) {
+      throw ImageSdkError.closed('input.readerStats', 'the browse input');
+    }
+    return _decodeReaderStats(
+      await _session._request('inputReaderStats', <String, Object?>{
+            'input': _id,
+            'reset': reset,
+          })
+          as Map,
+    );
+  }
 }
 
 /// A view living in the [QuirewiseBrowseSession] worker isolate.
@@ -832,6 +955,24 @@ final class BrowseView {
     checkImageViewRequest(request, 'view.estimate');
     return _decodeCost(
       await _session._request('viewEstimate', <String, Object?>{
+            'view': _id,
+            'request': _encodeRequest(request),
+          })
+          as Map,
+    );
+  }
+
+  /// Reports the decode path a render of [request] would take in the worker
+  /// (`qwi_view_path`, M7) without decoding or allocating pixels.  See
+  /// [ImageViewPath].
+  Future<ImageViewPath> path(ImageViewRequest request) async {
+    _session._ensureOpen('view.path');
+    if (isClosed) {
+      throw ImageSdkError.closed('view.path', 'the browse view');
+    }
+    checkImageViewRequest(request, 'view.path');
+    return _decodePath(
+      await _session._request('viewPath', <String, Object?>{
             'view': _id,
             'request': _encodeRequest(request),
           })
@@ -1382,6 +1523,88 @@ ImageAccounting _decodeAccounting(Map<Object?, Object?> m) => ImageAccounting(
   scratchPeakBytes: m['scratchPeakBytes'] as int,
 );
 
+Map<String, Object?> _encodePath(ImageViewPath p) => <String, Object?>{
+  'path': p.path,
+  'fallback': p.fallback,
+  'nativeRegion': p.nativeRegion,
+  'workingBytes': p.workingBytes,
+  'outputBytes': p.outputBytes,
+  'scanRows': p.scanRows,
+};
+
+ImageViewPath _decodePath(Map<Object?, Object?> m) => ImageViewPath(
+  path: m['path'] as int,
+  fallback: m['fallback'] as int,
+  nativeRegion: m['nativeRegion'] as int,
+  workingBytes: m['workingBytes'] as int,
+  outputBytes: m['outputBytes'] as int,
+  scanRows: m['scanRows'] as int,
+);
+
+Map<String, Object?> _encodeMemoryUsage(ImageMemoryUsage u) => <String, Object?>{
+  'flags': u.flags,
+  'budgetBytes': u.budgetBytes,
+  'totalLive': u.totalLive,
+  'totalPeak': u.totalPeak,
+  'reservedLive': u.reservedLive,
+  'reservedPeak': u.reservedPeak,
+  'sourceLive': u.sourceLive,
+  'decodedLive': u.decodedLive,
+  'workingLive': u.workingLive,
+  'cacheLive': u.cacheLive,
+  'outputLive': u.outputLive,
+  'jobLive': u.jobLive,
+  'sourcePeak': u.sourcePeak,
+  'decodedPeak': u.decodedPeak,
+  'workingPeak': u.workingPeak,
+  'cachePeak': u.cachePeak,
+  'outputPeak': u.outputPeak,
+  'jobPeak': u.jobPeak,
+  'scratchPeakBytes': u.scratchPeakBytes,
+};
+
+ImageMemoryUsage _decodeMemoryUsage(Map<Object?, Object?> m) => ImageMemoryUsage(
+  flags: m['flags'] as int,
+  budgetBytes: m['budgetBytes'] as int,
+  totalLive: m['totalLive'] as int,
+  totalPeak: m['totalPeak'] as int,
+  reservedLive: m['reservedLive'] as int,
+  reservedPeak: m['reservedPeak'] as int,
+  sourceLive: m['sourceLive'] as int,
+  decodedLive: m['decodedLive'] as int,
+  workingLive: m['workingLive'] as int,
+  cacheLive: m['cacheLive'] as int,
+  outputLive: m['outputLive'] as int,
+  jobLive: m['jobLive'] as int,
+  sourcePeak: m['sourcePeak'] as int,
+  decodedPeak: m['decodedPeak'] as int,
+  workingPeak: m['workingPeak'] as int,
+  cachePeak: m['cachePeak'] as int,
+  outputPeak: m['outputPeak'] as int,
+  jobPeak: m['jobPeak'] as int,
+  scratchPeakBytes: m['scratchPeakBytes'] as int,
+);
+
+ImageReaderStats _decodeReaderStats(Map<Object?, Object?> m) => ImageReaderStats(
+  calls: m['calls'] as int,
+  requestedBytes: m['requestedBytes'] as int,
+  bytes: m['bytes'] as int,
+  maxRequest: m['maxRequest'] as int,
+  minOffset: m['minOffset'] as int,
+  maxEnd: m['maxEnd'] as int,
+  shortReads: m['shortReads'] as int,
+);
+
+Map<String, Object?> _encodeReaderStats(ImageReaderStats s) => <String, Object?>{
+  'calls': s.calls,
+  'requestedBytes': s.requestedBytes,
+  'bytes': s.bytes,
+  'maxRequest': s.maxRequest,
+  'minOffset': s.minOffset,
+  'maxEnd': s.maxEnd,
+  'shortReads': s.shortReads,
+};
+
 // ---------------------------------------------------------------------------
 // Worker isolate
 // ---------------------------------------------------------------------------
@@ -1393,11 +1616,17 @@ class _WorkerJob {
 }
 
 class _WorkerState {
-  _WorkerState(this.toMain, this.runtime, this.executor, this.cache);
+  _WorkerState(this.toMain, this.runtime, this.executor, this.cache,
+      {required this.explicitCache});
   final SendPort toMain;
   final QuirewiseImageRuntime runtime;
   final ImageExecutor executor;
   final ImageCache cache;
+  /// True when the session was configured with an explicit cacheBudget
+  /// (including 0 = zero retention); false for the auto mode, where views are
+  /// created without an explicit cache so the native default internal cache
+  /// applies to reader-backed sources.
+  final bool explicitCache;
   final Map<int, ImageInput> inputs = <int, ImageInput>{};
   final Map<int, ImageView> views = <int, ImageView>{};
   final Map<int, _WorkerJob> jobs = <int, _WorkerJob>{};
@@ -1496,8 +1725,9 @@ Future<void> _browseWorkerEntry(Map<String, Object?> init) async {
     final QuirewiseImageRuntime runtime = QuirewiseImageRuntime.load(
       libraryPath: libraryPath,
     );
+    final int? configuredCacheBudget = opts['cacheBudget'] as int?;
     final ImageCache cache = runtime.createCache(
-      maxBytes: opts['cacheBudget'] as int,
+      maxBytes: configuredCacheBudget ?? 0,
       maxEntries: opts['cacheMaxEntries'] as int,
       maxEntryBytes: opts['cacheMaxEntryBytes'] as int,
     );
@@ -1507,7 +1737,13 @@ Future<void> _browseWorkerEntry(Map<String, Object?> init) async {
       prefetch: opts['prefetch'] as bool,
       maxLiveJobs: opts['maxLiveJobs'] as int,
     );
-    final _WorkerState state = _WorkerState(toMain, runtime, executor, cache);
+    final _WorkerState state = _WorkerState(
+      toMain,
+      runtime,
+      executor,
+      cache,
+      explicitCache: configuredCacheBudget != null,
+    );
     commands.listen((dynamic raw) {
       unawaited(_handleCommand(state, raw as Map<Object?, Object?>));
     });
@@ -1566,6 +1802,33 @@ Future<void> _handleCommand(_WorkerState st, Map<Object?, Object?> m) async {
           'id': inputId,
           'info': _encodeSourceInfo(info),
         });
+      case 'openFile':
+        final String path = m['path'] as String;
+        // The native library opens and positionally reads the file itself
+        // (qwi_source_open_path), so executor worker threads never call back
+        // into this isolate's Dart code and no bytes pass through Dart.
+        ImageInput? input;
+        try {
+          input = await st.runtime.openInputPath(path);
+          final ImageSourceInfo info = await input.info();
+          final int inputId = st.nextInput++;
+          final Map<String, Object?> payload = <String, Object?>{
+            'id': inputId,
+            'info': _encodeSourceInfo(info),
+          };
+          st.inputs[inputId] = input;
+          input = null;
+          st.replyOk(id, payload);
+        } finally {
+          // Opening/info failed after the native source was created: release
+          // it (the native close also closes the file) so nothing leaks.
+          final ImageInput? failed = input;
+          if (failed != null) {
+            try {
+              await failed.close();
+            } catch (_) {}
+          }
+        }
       case 'inputInfo':
         final ImageInput input = st.inputs[m['input'] as int]!;
         st.replyOk(id, _encodeSourceInfo(await input.info()));
@@ -1591,17 +1854,30 @@ Future<void> _handleCommand(_WorkerState st, Map<Object?, Object?> m) async {
         );
         st.replyOk(id, _encodeThumbnail(t));
       case 'inputClose':
-        final ImageInput? input = st.inputs.remove(m['input'] as int);
+        final int closeId = m['input'] as int;
+        final ImageInput? input = st.inputs.remove(closeId);
         if (input != null) await input.close();
         st.replyOk(id, true);
+      case 'inputReaderStats':
+        final ImageInput readerInput = st.inputs[m['input'] as int]!;
+        st.replyOk(
+          id,
+          _encodeReaderStats(
+            await readerInput.readerStats(reset: m['reset'] == true),
+          ),
+        );
       case 'viewCreate':
         final ImageInput input = st.inputs[m['input'] as int]!;
         final ImageView view = await input.createView(
           orientation: (m['orientation'] as int) == qwiOrientationApply
               ? ImageOrientationPolicy.apply
               : ImageOrientationPolicy.stored,
-          cache: st.cache,
+          cache: st.explicitCache ? st.cache : null,
           revision: m['revision'] as int,
+          // An explicit cache (including the zero-byte cache of cacheBudget 0)
+          // always wins over the native default internal cache, so the flag
+          // is not needed here and pre-M7 libraries keep accepting flags = 0.
+          useDefaultCache: true,
         );
         final int vid = st.nextView++;
         st.views[vid] = view;
@@ -1612,6 +1888,12 @@ Future<void> _handleCommand(_WorkerState st, Map<Object?, Object?> m) async {
           _decodeRequest(m['request'] as Map<Object?, Object?>),
         );
         st.replyOk(id, _encodeCost(cost));
+      case 'viewPath':
+        final ImageView view = st.views[m['view'] as int]!;
+        final ImageViewPath path = await view.path(
+          _decodeRequest(m['request'] as Map<Object?, Object?>),
+        );
+        st.replyOk(id, _encodePath(path));
       case 'viewSubmit':
         final ImageView view = st.views[m['view'] as int]!;
         final ImageViewRequest request = _decodeRequest(
@@ -1653,6 +1935,11 @@ Future<void> _handleCommand(_WorkerState st, Map<Object?, Object?> m) async {
           ),
         );
         st.replyOk(id, true);
+      case 'setMemoryBudget':
+        await st.runtime.setMemoryBudget(m['maxTotalBytes'] as int);
+        st.replyOk(id, true);
+      case 'memoryUsage':
+        st.replyOk(id, _encodeMemoryUsage(st.runtime.memoryUsage()));
       case 'accounting':
         st.replyOk(id, _encodeAccounting(st.runtime.accounting()));
       case 'cacheStats':

@@ -4,6 +4,66 @@ All notable changes to the Quirewise Image SDK product repository are
 recorded here. The native ABI major and the Dart package version are versioned
 separately from the Quirewise IR and Image libraries.
 
+## 0.4.0 (ABI major 1)
+
+Streaming browsing builds on 0.3.0: 91 exports (+6), 45 capability ids (+5); native
+ABI major remains 1 and all 0.3.0 signatures/layouts are unchanged.
+
+* Positional file sources: `qwi_source_open_path` (alias
+  `qwi_source_open_file`) with UTF-8 paths, native thread-safe reads (Windows
+  CreateFileW + OVERLAPPED, Linux open + pread, 64-bit offsets), owned handle
+  closed with the source/context; `qwi_source_reader_stats` (104 B: calls,
+  requested/read bytes, max request, offset range, short reads; optional reset).
+* Unified session budget: `qwi_context_set_memory_budget` (default 256 MiB,
+  explicit tightening) and `qwi_context_memory_usage` (192 B; legacy 72 B
+  prefix accepted).  Every session-held byte (source copy, materialised
+  reader bytes, decoded/working, stream session/index, cache/windows, output,
+  job metadata, in-flight/pending-release reservations) is admitted before
+  allocation; pressure stops prefetch, cancels stale jobs and evicts LRU cache
+  entries before refusing with `QWI_E_LIMIT "budget.total"`.
+* Stream views wired to the Image stream plan/session: per-view persistent
+  session with bounded checkpoint index, per-view serialisation, plan-driven
+  path/fallback (`qwi_view_path`), session+index+per-call working+output
+  reserved up front; PNG/JPEG/BMP/TIFF/BigTIFF native paths where the Image
+  build reports them; interlaced/animated/orientation/unsupported layouts
+  reported as fallbacks; bounded full-decode fallback admitted only when the
+  whole requirement fits the total budget; per-view frame-info cache so
+  multi-page plans do not re-read the container.
+* Default internal cache for reader-backed views (`min(32 MiB, total/4)`,
+  lazy, released with view/context; `QWI_VIEW_OPTION_NO_DEFAULT_CACHE` or an
+  explicit max_bytes=0 cache disables retention); reader cache identity =
+  per-open identity + total size + revision; scaled-window cache for
+  whole-viewport pan/zoom (whole scaled image when it fits, otherwise viewport
+  plus pan margin); 256px sub-tiles stay on the direct session-index path and
+  exact-tile cache.
+* POSIX read-ahead: 8 MiB ring + 1 MiB chunk for sequential PNG streams on
+  SDK-owned path sources only (never BMP/TIFF/BigTIFF/JPEG/fallback/custom
+  readers/Windows); 9 MiB admitted to working before start and released on
+  stop; skipped when the budget cannot admit it; started just before a stream
+  decode and stopped+joined when it returns; real file I/O counted in reader
+  stats while active (ring hits not double-counted).
+* Cancellation and close: queued/running cancel through read/decode/scale,
+  final cancel/generation check before any cache write; no output/cache on
+  cancel, no callback after close, session/index/cache/output reservations
+  released with view/context.
+* Reader browse limits separated from editing: default browse source cap
+  1 TiB (not the default max_encoded_bytes; explicit tightening applies at
+  open and view plan); default decoded/working/output caps for reader fallback
+  come from the total budget (explicit QwiBudget and explicit max_pixels still
+  apply); source geometry is not checked for streaming.
+* Error attribution: nested internal public calls no longer replace the outer
+  operation name or leave an ignored error behind.
+* View fallback scaling (full-frame decode then crop/scale, including
+  interlaced PNG, oriented JPEG/TIFF and other non-native paths) now uses the
+  canonical v2 mapping `dx = min(dw-1, floor((2*sx+1)*dw/(2*sw)))` (and y),
+  where `sw/sh` are the rounded scaled dimensions, matching thumbnails and
+  codec `sampling=2`.  The earlier M6 rational `den/(2*num)` mapping differed
+  for non-integer scales at non-zero origins; integer scaled dimensions are
+  unchanged.  Native stream, scaled-window and cache paths already used the
+  canonical mapping.
+* Docs: M7 sections in API/CAPABILITIES/ABI; colour stays codec-RGBA8 without
+  ICC/gamma management (`QWI_LIMIT_COLOUR_UNMANAGED`).
+
 ## 0.3.0
 
 Read-only browse release (M6-1 .. M6-4) on ABI major 1.  Native product and
@@ -109,41 +169,41 @@ unsupported" expectations are intentionally superseded by M3's JPEG support).
 Native library (`quirewise_image_sdk`, ABI 1, release 0.2.0, 34 exports):
 
 * **JPEG import** via `qwi_open_bytes` (SOI content detection): decodes through
-  Image's public pixels API, RGB24/GRAY8 → straight RGBA8 with A=255, 8-bit
+  Image's public pixels API, RGB24/GRAY8 鈫?straight RGBA8 with A=255, 8-bit
   sample precision only; progressive accepted when Image decodes it. EXIF
   orientation is parsed and diagnosed but never applied; EXIF/XMP/ICC/COM
   metadata is discarded. Malformed/truncated headers (`jpeg.header`),
   decoder-rejected/truncated scans (`jpeg.decode`), unsupported precision
   (`jpeg.precision`), limits and empty/non-image input are explicit failures
   with no project published. Capability `open.jpeg`.
-* **JPEG export** via `qwi_encode(QWI_OUTPUT_JPEG)` → `QWI_BUFFER_JPEG`:
+* **JPEG export** via `qwi_encode(QWI_OUTPUT_JPEG)` 鈫?`QWI_BUFFER_JPEG`:
   opaque-only; any rendered alpha != 255 returns the appended
   `QWI_E_FIDELITY = 13` (category `QWI_ERROR_FIDELITY_LOSS`, detail
   `encode.jpeg.alpha_not_opaque`, message names the first offending pixel and
-  alpha) and writes nothing — alpha is never dropped, flattened or
+  alpha) and writes nothing 鈥?alpha is never dropped, flattened or
   premultiplied. Opaque canvases encode deterministically to lossy JPEG at
   Image's built-in quality (RGB24; no quality control), with no EXIF/ICC/XMP/
   COM metadata and no orientation; output is re-checked against
   `max_encoded_bytes`. Capability `encode.jpeg`. The M2
   `encode.jpeg.unsupported` rejection is gone.
 * **Whole-canvas transforms** (atomic, undoable, compose with existing edits):
-  * `qwi_crop(project, x, y, width, height)` — new canvas `[x,x+w)×[y,y+h)`;
+  * `qwi_crop(project, x, y, width, height)` 鈥?new canvas `[x,x+w)脳[y,y+h)`;
     placements wholly inside keep their resource object, wholly outside are
     dropped, straddling placements are clipped into new sub-rectangle
     resources (shared when they shared the old resource and the same
     sub-rectangle); derived ids `<old>-crop-<l>-<t>-<w>-<h>` made unique;
     uncovered pixels stay transparent; zero instances allowed and round-trips
     through IR. Errors: `crop.region`, `crop.out_of_bounds` (never clamped).
-  * `qwi_rotate(project, quarter_turns)` — 90/180/270 clockwise; every RGBA
+  * `qwi_rotate(project, quarter_turns)` 鈥?90/180/270 clockwise; every RGBA
     byte moves exactly; dimensions swap for 90/270; resources keep their ids,
     so sharing and distinct bindings are preserved; other values (including 0)
-    → `rotate.quarters`.
-  * `qwi_scale(project, numerator, denominator)` — exact rational nearest-
+    鈫?`rotate.quarters`.
+  * `qwi_scale(project, numerator, denominator)` 鈥?exact rational nearest-
     neighbour centre sampling with integer round-half-up dimensions
     (`max(1, (v*num + den/2)/den)`), origin mapping with right/down clamp only;
     resources keep ids, sharing preserved; 64-bit intermediates checked against
-    `max_dimension`/`max_pixels` before allocation; zero ratio →
-    `scale.ratio`, limits → `limit.dimension`/`limit.pixels`.
+    `max_dimension`/`max_pixels` before allocation; zero ratio 鈫?
+    `scale.ratio`, limits 鈫?`limit.dimension`/`limit.pixels`.
 * **Diagnostics**: `qwi_snapshot_diagnostics` (`QwiSnapshotDiagnostics`:
   provenance `QwiSourceFormat`, lossy source, raw EXIF orientation 0..8 and
   "present, needs rotation" flag, metadata discarded, current canvas fully
@@ -178,8 +238,8 @@ Tests and fixtures:
   still links only `Quirewise::ImageSdk` and the installed shared library's
   exports are exactly the 34 `qwi_*` symbols.
 * Dart package `quirewise_image` 0.2.0: new `ImageProject.crop/rotate/scale`,
-  `ImageSnapshot.diagnostics()` → `SnapshotDiagnostics`, runtime
-  `encodeDiagnostics(ImageOutput)` → `EncodeDiagnostics`, `ImageSource` enum;
+  `ImageSnapshot.diagnostics()` 鈫?`SnapshotDiagnostics`, runtime
+  `encodeDiagnostics(ImageOutput)` 鈫?`EncodeDiagnostics`, `ImageSource` enum;
   `ImageOutput.jpeg` documented as opaque-only. Real-library tests grew from
   32 to **56** (`jpeg_test.dart`, `transform_test.dart`; existing png/abi
   tests updated for supported JPEG and 19 capabilities).
@@ -199,7 +259,7 @@ arbitrary-angle rotation, interpolation filters); Linux x86_64 only was built
 and tested. Quirewise IR is Apache-2.0 licensed; tagged releases still require the
 reviewed Check release gate.
 
-## 0.1.0 — M2 candidate (unreleased; historical)
+## 0.1.0 鈥?M2 candidate (unreleased; historical)
 
 Initial standalone product repository: native C11 library, Dart FFI package and
 pure-Dart CLI editor.
@@ -234,7 +294,7 @@ Native library (`quirewise_image_sdk`, independent ABI major 1):
 * Outputs: `qwi_render` (tight straight top-down RGBA8), `qwi_encode` (static
   8-bit RGBA PNG, lossless; JPEG explicitly unsupported), `qwi_save_ir`
   (self-contained QWIR text / QWB binary; sharing and ids preserved;
-  save→open→save byte-identical) and `qwi_buffer_data`/`info`/`release`.
+  save鈫抩pen鈫抯ave byte-identical) and `qwi_buffer_data`/`info`/`release`.
 * Handle lifetime safety: project/snapshot/buffer tombstones report
   `QWI_E_CLOSED` for double release/use-after-release/wrong-kind handles;
   `NULL` and repeated releases are safe; failures clear outputs; a snapshot

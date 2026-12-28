@@ -1,14 +1,13 @@
 # `quirewise_image` — Dart FFI binding for the Quirewise Image SDK
 
 Dart 3 package (`ffi ^2.1.0`) exposing the native **Quirewise Image SDK ABI 1**
-as a small value API. Version **0.3.0** is the M6-complete package on native
+as a small value API. Version **0.4.0** is the M7 streaming package on native
 ABI major 1: it includes the M3 slice (JPEG import/export with the
 opaque-only rule, crop/rotate/scale transforms, and provenance/loss/
 metadata/orientation/opacity diagnostics) plus the M6 browse, view,
 async/cache and animation-timeline surfaces.
 There is no Flutter dependency and no code generation. Tested with Dart 3.11.5
-on Windows x86_64 against the real shared native library (126 real-library
-tests through M6-4); the M6 surface is not verified on Linux x86_64 yet.
+against the shared library on Windows and Linux x86_64.
 
 The binding owns native handle bookkeeping, ABI/layout validation, error
 translation and buffer copying; callers work with Dart `String`, records,
@@ -180,6 +179,73 @@ plan; the host owns the clock — the package adds no timer or thread.
   prints timing and positions, simulates a stepped clock and can write PNG
   frames.
 
+## M7 large-image / streaming additions (appended to ABI major 1)
+
+The M7 surface keeps ABI 1 and the M6 async session model; every addition is
+appended, so an M6 library still loads and only the M7 calls fail with
+`unsupported` / `capability.missing`.
+
+* **Path-opened browse source.** `QuirewiseBrowseSession.openInputFile(path)`
+  asks the worker's native library to open and positionally read a file
+  (`qwi_source_open_path`); no bytes cross Dart, the file is never preloaded
+  or copied whole, and the main isolate is not blocked.  The native reader is
+  safe on executor worker threads (it is the library's own file I/O, not a
+  Dart callback).  `QuirewiseImageRuntime.openInputPath(path)` is the
+  synchronous equivalent; `openInputReadAt` stays for hosts whose Dart
+  callback runs on the calling thread (its `NativeCallable.isolateLocal` must
+  not be invoked from executor worker threads).  Paths are UTF-8.  Missing or
+  unopenable paths fail with `notFound` / `input.open_file`, an empty file
+  with `malformed` / `input.empty`, a file over the browse source cap with
+  `tooLarge` / `budget.source`; the file handle is closed by the input,
+  session or context close, including after a failed open.
+* **Reader counters.** `ImageInput.readerStats({bool reset = false})` and
+  `BrowseInput.readerStats(...)` return `ImageReaderStats`
+  (`qwi_source_reader_stats`): `calls`, `requestedBytes`, `bytes`,
+  `maxRequest`, `minOffset` (-1 when no read), `maxEnd`, `shortReads`.  The
+  counters are handle-local, include the open-time header/directory reads and
+  are cleared after a `reset: true` snapshot (as are `requestedBytes`/
+  `readBytes` in `info()`/`refreshInfo()`).  Cache hits read zero source
+  bytes.
+* **Total session memory budget.** `QuirewiseImageRuntime.setMemoryBudget(bytes)`
+  / `memoryUsage()` and the session equivalents (`setMemoryBudget`,
+  `memoryUsage`) wrap `qwi_context_set_memory_budget` /
+  `qwi_context_memory_usage`.  The default is 256 MiB of simultaneously live
+  native bytes; a caller may tighten it, for example to 128 MiB for the
+  324 MB PNG replay.  0 restores the default; a value above the native hard
+  ceiling fails with `outOfRange` and changes nothing.  `ImageMemoryUsage`
+  reports `budgetBytes`, `totalLive`/`totalPeak`, `reservedLive`/
+  `reservedPeak`, the per-category live/peak bytes (`source`, `decoded`,
+  `working`, `cache`, `output`, `job`), `scratchPeakBytes` and `flags` /
+  `scratchUnknown` (true when a full-frame fallback used unobservable codec
+  scratch; `scratchPeakBytes` is then the `0xffffffffffffffff` sentinel and
+  must not be read as bytes).  `ImageAccounting` remains the detailed counter
+  view; `totalLive` is the sum of the six categories plus `reservedLive`.
+* **Decode-path query.** `ImageView.path(request)` / `BrowseView.path(request)`
+  return `ImageViewPath` (`qwi_view_path`): `path` 1 = full decode then crop,
+  2 = random native region, 3 = sequential scan retaining the target;
+  `fallback` 0 = the path is available, otherwise a reason code (a render
+  must not silently claim the path); `workingBytes`, `outputBytes`,
+  `scanRows`.  It is a planning query and never decodes.
+* **Cache modes.** `BrowseSessionOptions.cacheBudget` is nullable:
+  omitted/`null` (auto) attaches no explicit cache, so a reader-backed view
+  uses the native default internal cache (bounded by the session total
+  budget); `0` is strict zero retention (an explicit zero-byte cache);
+  `> 0` attaches an explicit session output cache with that byte cap.
+  Recommended for browsing: `cacheBudget: 32 << 20` (the 32 MiB is inside the
+  total session budget).  `ImageInput.createView(useDefaultCache: false)`
+  sets `QWI_VIEW_OPTION_NO_DEFAULT_CACHE` for a host that passes no cache and
+  wants no internal cache.  Cache hits deliver FROM_CACHE with zero decoded
+  bytes, `decodedBytes`/`workingBytes` 0 and `cacheBytes` set;
+  `cacheStats()`/`accounting()` expose hit/miss counts.  Bump the view
+  `revision` when a file at a path is replaced, or call
+  `invalidateRevision`/`clearCache`/`setCacheBudget(0)` to force misses.
+* **Workload.** `examples/dart/bin/qwi_browse_workload.dart` adds
+  `open_file`, `path`, `estimate`, `memory_usage`, `reader_stats`,
+  `cancel_and_await`, `set_memory_budget`, `set_budget`, `sleep` and records
+  per-step wall time, caller timer max gap, `ProcessInfo.currentRss`, reader
+  deltas, `rgba_sha256` and optional rasters.  See the M7 section of
+  `examples/dart/README.md`.
+
 ## Install / load
 
 For local development use a path dependency:
@@ -303,7 +369,7 @@ for the Dart region and frame selection APIs.
 first eleven names/order match; `invalidArgument`, `memory`, `state`,
 `notFound` cover native C statuses the proposal did not name.
 
-## Scope and limitations (ABI 1, package 0.3.0 / M6 complete)
+## Scope and limitations (ABI 1, package 0.4.0 / M7 streaming)
 
 * Straight RGBA8 in memory; flat top-down tightly packed rows; alpha preserved
   verbatim; later placements overwrite earlier pixels byte-for-byte (no blend).
@@ -336,8 +402,10 @@ first eleven names/order match; `invalidArgument`, `memory`, `state`,
   control, EXIF orientation application, JPEG precision other than 8-bit,
   per-instance transforms, flipping, arbitrary-angle rotation, interpolation
   filters/blending, colour management, animation editing, redo,
-  persisted undo history, cancellation, caller-supplied allocators,
-  streaming. See `docs/CAPABILITIES.md`.
+  persisted undo history, caller-supplied allocators. See
+  `docs/CAPABILITIES.md`. (M7 adds streaming/native-region browse views,
+  cancellation, session budgets and path-opened sources; whole-image editing
+  still decodes/copies a full raster.)
 * Methods are `Future`-returning for an async-ready API, but native calls run
   synchronously on the calling isolate in ABI 1 (no worker-isolate offload, no
   cancellation). Do not call the same runtime concurrently from multiple
@@ -345,7 +413,10 @@ first eleven names/order match; `invalidArgument`, `memory`, `state`,
 * Inputs are copied before the call returns; outputs are Dart-owned
   `Uint8List` copies and native buffers are released immediately. No native
   pointer escapes.
-* Loader/runtime never perform file I/O; callers read/write bytes themselves.
+* The M6 loader/runtime never perform file I/O; callers read/write bytes
+  themselves. The M7 path entry points (`openInputPath`, `openInputFile`)
+  delegate file I/O to the native library (`qwi_source_open_path`); they do
+  not expose paths, handles or native pointers to Dart.
 
 ## Tests
 

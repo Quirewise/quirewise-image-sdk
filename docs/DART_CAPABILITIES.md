@@ -56,7 +56,8 @@ a signed Q32.32 origin in scaled-display pixels:
 ```text
 sw = max(1, floor((dw*num + floor(den/2)) / den))       (likewise sh)
 sx = floor(origin_x_q32 / 2^32) + viewport_x
-dx = min(dw-1, floor((2*sx+1)*den / (2*num)))           (likewise sy -> dy)
+dx = min(dw-1, floor((2*sx+1)*dw / (2*sw)))
+dy = min(dh-1, floor((2*sy+1)*dh / (2*sh)))             (canonical rounded dst)
 inside 0<=sx<sw and 0<=sy<sh: display pixel (dx,dy); outside: 0,0,0,0
 ```
 

@@ -58,6 +58,40 @@ void qwi__error_reset(const char *operation)
                    operation != NULL ? operation : "");
 }
 
+void qwi__error_scope_save(QwiErrorScope *scope)
+{
+    if (scope == NULL) {
+        return;
+    }
+    scope->state = qwi_error_state;
+    qwi__copy_cstr(scope->pending, sizeof(scope->pending), qwi_pending_operation);
+}
+
+void qwi__error_scope_restore(QwiErrorScope *scope)
+{
+    if (scope == NULL) {
+        return;
+    }
+    qwi_error_state = scope->state;
+    qwi__copy_cstr(qwi_pending_operation, sizeof(qwi_pending_operation), scope->pending);
+}
+
+void qwi__error_scope_adopt(QwiErrorScope *scope, QwiStatus nested_status)
+{
+    if (scope == NULL) {
+        return;
+    }
+    if (nested_status == QWI_OK) {
+        qwi__error_scope_restore(scope);
+        return;
+    }
+    /* Keep the inner failure's status/category/detail/message, but attribute
+     * it to the outer public operation that the caller actually invoked. */
+    qwi__copy_cstr(qwi_error_state.operation, sizeof(qwi_error_state.operation),
+                   scope->pending);
+    qwi__copy_cstr(qwi_pending_operation, sizeof(qwi_pending_operation), scope->pending);
+}
+
 QwiStatus qwi__last_status(void)
 {
     return qwi_error_state.status;

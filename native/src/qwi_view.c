@@ -1,31 +1,144 @@
-/* M6-2 view: read-only viewport / tile / rational-scale rendering.
+/* Read-only viewport / tile / rational-scale rendering.
  *
- * The SDK owns the frozen geometry and the budget pre-flight.  The full-frame
- * decode is delegated to the Image browse API (M6-1 thumbnail entry at the
- * exact display/stored dims); every view path is decode-then-crop, reported
- * honestly as QWI_VIEW_FLAG_POST_CROP.  NATIVE_REGION is never set.
+ * The SDK owns the frozen geometry, the budget pre-flight and the output
+ * cache.  M7: reader-backed (positional) sources stream through a persistent
+ * per-view Image stream session (plan decides native vs fallback; the session
+ * owns the bounded checkpoint index and is serialised per view).  When the
+ * installed Image headers have no plan/session surface, the earlier stateless
+ * PNG-only streaming path is used.  Unsupported layouts fall back to a
+ * budget-accounted full-frame decode reported truthfully as POST_CROP; no
+ * silent native claim is made.
  */
 #include "qwi_internal.h"
 
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+typedef CRITICAL_SECTION QwiViewLock;
+static void qwi_view_lock_init(QwiViewLock *lock)
+{
+    InitializeCriticalSection(lock);
+}
+static void qwi_view_lock_destroy(QwiViewLock *lock)
+{
+    DeleteCriticalSection(lock);
+}
+static void qwi_view_lock_acquire(QwiViewLock *lock)
+{
+    EnterCriticalSection(lock);
+}
+static void qwi_view_lock_release(QwiViewLock *lock)
+{
+    LeaveCriticalSection(lock);
+}
+#else
+#include <pthread.h>
+typedef pthread_mutex_t QwiViewLock;
+static void qwi_view_lock_init(QwiViewLock *lock)
+{
+    (void)pthread_mutex_init(lock, NULL);
+}
+static void qwi_view_lock_destroy(QwiViewLock *lock)
+{
+    (void)pthread_mutex_destroy(lock);
+}
+static void qwi_view_lock_acquire(QwiViewLock *lock)
+{
+    (void)pthread_mutex_lock(lock);
+}
+static void qwi_view_lock_release(QwiViewLock *lock)
+{
+    (void)pthread_mutex_unlock(lock);
+}
+#endif
+
+#if !defined(_WIN32)
+/* M7 prefetch policy: read-ahead is only for the sequential PNG stream (the
+ * 324 MB-class sequential bottleneck).  Random-access codecs (BMP, TIFF,
+ * BigTIFF) and JPEG must not read unrelated bytes: their 256px blocks would
+ * otherwise pull an 8 MiB ring.  Fallback/thumbnail paths keep synchronous
+ * reads. */
+static int qwi_view_prefetch_allowed(const QwiViewPlan *plan, const QwiSource *source)
+{
+    return plan->native_stream != 0 && plan->stream_path == 3u && source != NULL &&
+           strcmp(source->info.format, "png") == 0;
+}
+#endif
+
+/* M7: drop one payload reference.  The last holder releases the view; an
+ * SDK-internal default cache owned by the view is then released with it.
+ * When the drop happens while the context lock is held (job worker) the cache
+ * release is deferred to qwi__cache_drain_deferred() at the next safe point;
+ * during qwi_context_release (no lock held, context tearing down) it is
+ * released immediately. */
+static void qwi_view_destroy(QwiViewObj *view, int locked)
+{
+    QwiContext *context = view->context;
+    QwiCache *owned_cache = view->owned_cache;
+    QwiSource *source = view->source;
+
+    /* M7: the stream session keeps using the source reader; release it and
+     * its session/index working reservation before dropping the source. */
+    if (view->session != NULL) {
+#if defined(QWI_HAVE_IMAGE_STREAM_PLAN)
+        qwi__stream_session_release((QwiStreamSession *)view->session);
+#endif
+        view->session = NULL;
+    }
+    if (view->session_lock != NULL) {
+        QwiViewLock *lock = (QwiViewLock *)view->session_lock;
+        qwi_view_lock_destroy(lock);
+        free(lock);
+        view->session_lock = NULL;
+    }
+    if (view->session_reserved != 0u && context != NULL) {
+        qwi__memory_free(context, QWI_ACCT_WORKING, view->session_reserved);
+        view->session_reserved = 0u;
+    }
+    view->source = NULL;
+    view->cache = NULL;
+    view->owned_cache = NULL;
+    free(view);
+    if (source != NULL) {
+        qwi__source_unref(source);
+    }
+    if (owned_cache == NULL || context == NULL) {
+        return;
+    }
+    if (context->releasing != 0u) {
+        qwi_cache_release(owned_cache);
+    } else if (locked != 0) {
+        qwi__cache_defer_release_locked(context, owned_cache);
+    } else {
+        qwi__cache_defer_release(context, owned_cache);
+    }
+}
+
 void qwi__view_unref(QwiViewObj *view)
 {
-    uint32_t remaining;
-
     if (view == NULL) {
         return;
     }
-    remaining = __atomic_sub_fetch(&view->refs, 1u, __ATOMIC_SEQ_CST);
-    if (remaining != 0u) {
+    if (__atomic_sub_fetch(&view->refs, 1u, __ATOMIC_SEQ_CST) != 0u) {
         return;
     }
-    if (view->source != NULL) {
-        qwi__source_unref(view->source);
-        view->source = NULL;
+    qwi_view_destroy(view, 0);
+}
+
+void qwi__view_unref_locked(QwiViewObj *view)
+{
+    if (view == NULL) {
+        return;
     }
-    free(view);
+    if (__atomic_sub_fetch(&view->refs, 1u, __ATOMIC_SEQ_CST) != 0u) {
+        return;
+    }
+    qwi_view_destroy(view, 1);
 }
 
 void qwi__view_payload_free(void *payload)
@@ -50,6 +163,52 @@ static int64_t qwi_floor_q32(int64_t value)
     }
     return quotient;
 }
+
+#if defined(QWI_HAVE_IMAGE_STREAM_PLAN)
+/* Build the Image stream request for a planned view request.  At 1:1 with the
+ * tile fully inside the image a source window is requested (random-access
+ * codecs such as BMP/TIFF do not scan the whole image); otherwise a
+ * rational-scale request with a signed scaled origin is used (pixels outside
+ * the scaled image are transparent). */
+static void qwi_view_stream_request(const QwiViewPlan *plan, const QwiViewRequest *request,
+                                    QwImagePixelsCancelFn cancel, void *cancel_context,
+                                    QwImagePixelsStreamRequest *out)
+{
+    int64_t origin_x = qwi_floor_q32(request->origin_x_q32);
+    int64_t origin_y = qwi_floor_q32(request->origin_y_q32);
+    int64_t sx0 = origin_x + (int64_t)plan->tile_x;
+    int64_t sy0 = origin_y + (int64_t)plan->tile_y;
+    int window_mode = request->scale_num == request->scale_den && sx0 >= 0 && sy0 >= 0 &&
+                      (uint64_t)sx0 + (uint64_t)plan->tile_w <= (uint64_t)plan->dw &&
+                      (uint64_t)sy0 + (uint64_t)plan->tile_h <= (uint64_t)plan->dh;
+
+    memset(out, 0, sizeof(*out));
+    out->struct_size = sizeof(*out);
+    out->frame_index = plan->image_frame_index;
+    out->orientation = (uint32_t)QWIMAGE_ORIENTATION_POLICY_RAW;
+    out->out_width = plan->tile_w;
+    out->out_height = plan->tile_h;
+    out->cancel = cancel;
+    out->cancel_context = cancel_context;
+    if (window_mode) {
+        out->x = (uint32_t)sx0;
+        out->y = (uint32_t)sy0;
+        out->width = plan->tile_w;
+        out->height = plan->tile_h;
+        out->sampling = (uint32_t)QWIMAGE_SAMPLE_NEAREST;
+    } else {
+        out->x = 0u;
+        out->y = 0u;
+        out->width = plan->dw;
+        out->height = plan->dh;
+        out->sampling = 2u;
+        out->scale_num = request->scale_num;
+        out->scale_den = request->scale_den;
+        out->scale_origin_x = origin_x + (int64_t)plan->tile_x;
+        out->scale_origin_y = origin_y + (int64_t)plan->tile_y;
+    }
+}
+#endif
 
 /* min(cap, floor(a * m / b)) without overflow; b must be > 0. */
 static uint64_t qwi_muldiv_cap(uint64_t a, uint64_t m, uint64_t b, uint64_t cap)
@@ -158,6 +317,66 @@ static uint64_t qwi_budget_mem_ceiling(const QwiContext *context)
     return context->max_pixels > UINT64_MAX / 4u ? UINT64_MAX : context->max_pixels * 4u;
 }
 
+static int qwi_view_native_png_source(const QwiSource *source)
+{
+    return source != NULL && source->kind == QWI_SOURCE_KIND_READER &&
+           strcmp(source->info.format, "png") == 0 &&
+           source->png_interlaced == 0u &&
+           source->info.sequence_kind == (uint32_t)QWI_SEQUENCE_SINGLE &&
+           source->info.frame_count == 1u && source->info.has_cover == 0u &&
+           source->info.orientation == 0u &&
+           (source->info.flags & (uint32_t)QWI_SOURCE_FLAG_ORIENTATION_APPLIED) == 0u &&
+           source->info.channels != 0u && source->info.bit_depth != 0u;
+}
+
+/* M7 default output cache for reader-backed views.  Created lazily on the
+ * first cacheable render (when the caller passed cache == NULL and did not set
+ * QWI_VIEW_OPTION_NO_DEFAULT_CACHE); bounded by min(32 MiB, total/4) and always
+ * subject to the session total budget and QwiBudget.max_cache_bytes.  Views
+ * never get an implicit cache for byte sources, and an explicit cache always
+ * wins.  Ownership: view->owned_cache is released with the view/context. */
+static QwiCache *qwi_view_active_cache(QwiViewObj *view)
+{
+    QwiContext *context;
+    QwiCache *cache;
+
+    if (view->cache != NULL) {
+        return view->cache;
+    }
+    if (view->source == NULL || view->source->kind != QWI_SOURCE_KIND_READER ||
+        (view->flags & (uint32_t)QWI_VIEW_OPTION_NO_DEFAULT_CACHE) != 0u) {
+        return NULL;
+    }
+    context = view->context;
+    qwi__sync_lock(context);
+    if (view->cache == NULL && view->owned_cache == NULL) {
+        uint64_t total = context->budget_total_bytes != 0u
+                             ? context->budget_total_bytes
+                             : (uint64_t)QWI_BROWSE_DEFAULT_TOTAL_BYTES;
+        uint64_t cap = total / 4u;
+        QwiCacheOptions cache_options = QWI_CACHE_OPTIONS_INIT;
+        QwiErrorScope error_scope;
+        QwiCache *created = NULL;
+
+        if (cap > UINT64_C(32) * 1024u * 1024u) {
+            cap = UINT64_C(32) * 1024u * 1024u;
+        }
+        cache_options.max_bytes = cap;
+        /* The internal cache is an implementation detail of this render: its
+         * creation must not replace the caller-visible error operation or
+         * leave an ignored OOM recorded against a successful render. */
+        qwi__error_scope_save(&error_scope);
+        if (cap != 0u && qwi_cache_create(context, &cache_options, &created) == QWI_OK) {
+            view->owned_cache = created;
+            view->cache = created;
+        }
+        qwi__error_scope_restore(&error_scope);
+    }
+    cache = view->cache;
+    qwi__sync_unlock(context);
+    return cache;
+}
+
 QwiStatus qwi_context_set_budget(QwiContext *context, const QwiBudget *budget)
 {
     uint64_t source_ceiling;
@@ -230,9 +449,14 @@ QwiStatus qwi_context_set_budget(QwiContext *context, const QwiBudget *budget)
     jobs = budget->max_live_jobs;    /* 0 = default scheduling */
 
     context->budget_source_bytes = source;
+    context->budget_source_explicit = budget->max_source_bytes != 0u ? 1u : 0u;
+    context->browse_source_cap = qwi__browse_source_cap(context);
     context->budget_decoded_bytes = decoded;
+    context->budget_decoded_explicit = budget->max_decoded_bytes != 0u ? 1u : 0u;
     context->budget_working_bytes = working;
+    context->budget_working_explicit = budget->max_working_bytes != 0u ? 1u : 0u;
     context->budget_output_bytes = output;
+    context->budget_output_explicit = budget->max_output_bytes != 0u ? 1u : 0u;
     context->budget_cache_bytes = cache;
     context->budget_live_jobs = jobs;
     return QWI_OK;
@@ -241,6 +465,49 @@ QwiStatus qwi_context_set_budget(QwiContext *context, const QwiBudget *budget)
 /* ------------------------------------------------------------------------- */
 /* Planning: validate the request, compute geometry and required bytes      */
 /* ------------------------------------------------------------------------- */
+
+/* M7: frame/page facts cache.  For multi-page TIFF (and other multi-frame
+ * sources) qwi_view_plan needs per-frame display dims; asking Image for them
+ * on every qwi_view_path/render/submit re-reads the container.  Cache up to 8
+ * frames per view (slot = index & 7) under the per-view lock; one read per
+ * distinct frame, then zero reader traffic. */
+static QwiStatus qwi_view_frame_info(QwiViewObj *view, uint32_t index, QwiFrameInfo *out)
+{
+    QwiViewLock *lock = (QwiViewLock *)view->session_lock;
+    uint32_t slot = index & 7u;
+    int locked = 0;
+
+    if (lock != NULL) {
+        qwi_view_lock_acquire(lock);
+        locked = 1;
+    }
+    if ((view->frame_cache_mask & (1u << slot)) != 0u &&
+        view->frame_cache[slot].index == index) {
+        *out = view->frame_cache[slot];
+        if (locked) {
+            qwi_view_lock_release(lock);
+        }
+        return QWI_OK;
+    }
+    {
+        QwiFrameInfo frame;
+        QwiStatus status;
+
+        memset(&frame, 0, sizeof(frame));
+        frame.struct_size = (uint32_t)sizeof(frame);
+        frame.version = (uint32_t)QWI_BROWSE_API_VERSION;
+        status = qwi__source_frame_info_payload(view->source, index, &frame);
+        if (status == QWI_OK) {
+            view->frame_cache[slot] = frame;
+            view->frame_cache_mask |= 1u << slot;
+            *out = frame;
+        }
+        if (locked) {
+            qwi_view_lock_release(lock);
+        }
+        return status;
+    }
+}
 
 QwiStatus qwi__view_plan(QwiViewObj *view, const QwiViewRequest *request,
                           QwiViewPlan *plan)
@@ -256,6 +523,11 @@ QwiStatus qwi__view_plan(QwiViewObj *view, const QwiViewRequest *request,
     uint32_t tile_x, tile_y, tile_w, tile_h;
     uint32_t fdw, fdh;
     int apply;
+    int native_stream;
+    uint64_t row_bits, row_bytes;
+    uint64_t source_bytes = 0u;
+    uint64_t required_total;
+    uint64_t source_cap;
 
     memset(plan, 0, sizeof(*plan));
     if (request == NULL) {
@@ -324,10 +596,7 @@ QwiStatus qwi__view_plan(QwiViewObj *view, const QwiViewRequest *request,
     } else {
         uint32_t fdw_local;
         uint32_t fdh_local;
-        memset(&frame, 0, sizeof(frame));
-        frame.struct_size = (uint32_t)sizeof(frame);
-        frame.version = (uint32_t)QWI_BROWSE_API_VERSION;
-        status = qwi__source_frame_info_payload(view->source, request->frame, &frame);
+        status = qwi_view_frame_info(view, request->frame, &frame);
         if (status != QWI_OK) {
             return status;
         }
@@ -375,28 +644,133 @@ QwiStatus qwi__view_plan(QwiViewObj *view, const QwiViewRequest *request,
                                     : (uint32_t)(request->frame - 1u))
             : request->frame;
 
-    plan->flags = (uint32_t)QWI_VIEW_FLAG_POST_CROP;
+    {
+        uint64_t base_working = 0u;
+        uint64_t decode_working = 0u;
+
+#if defined(QWI_HAVE_IMAGE_STREAM_PLAN)
+        if (view->session != NULL) {
+            QwImagePixelsStreamRequest stream_request;
+            QwImagePixelsStreamPlan stream_plan;
+            QwStatus plan_status;
+
+            qwi_view_stream_request(plan, request, NULL, NULL, &stream_request);
+            memset(&stream_plan, 0, sizeof(stream_plan));
+            stream_plan.struct_size = sizeof(stream_plan);
+            plan_status = qwi__stream_session_plan((QwiStreamSession *)view->session,
+                                                   &stream_request, &stream_plan);
+            base_working = view->session_reserved;
+            if (plan_status == QW_STATUS_OK) {
+                /* The plan is authoritative for this request: native stream
+                 * (random region or sequential scan) or an explicit fallback
+                 * reason.  It never silently chooses a full decode. */
+                native_stream = stream_plan.supported != 0u ? 1 : 0;
+                plan->stream_path = stream_plan.path;
+                plan->stream_fallback = stream_plan.fallback;
+                plan->stream_random = (native_stream && stream_plan.path == 2u) ? 1 : 0;
+                plan->stream_rows = stream_plan.index_bytes != 0u
+                                        ? stream_plan.warm_rows_scanned
+                                        : stream_plan.cold_rows_scanned;
+                if (stream_plan.session_bytes + stream_plan.index_limit_bytes > base_working) {
+                    base_working = stream_plan.session_bytes + stream_plan.index_limit_bytes;
+                }
+                decode_working = native_stream ? stream_plan.working_bytes : 0u;
+                if (native_stream == 0 && plan->stream_fallback == 0u) {
+                    plan->stream_fallback = 1u;
+                }
+                if (native_stream != 0 && plan->stream_path == 0u) {
+                    plan->stream_path = 3u;
+                }
+            } else {
+                native_stream = 0;
+                plan->stream_path = 1u;
+                plan->stream_fallback = 1u;
+            }
+        } else
+#endif
+        {
+            /* No session surface (older Image install): the earlier stateless
+             * PNG-only stream path; other layouts are a display-reported
+             * fallback. */
+            native_stream = qwi_view_native_png_source(view->source) &&
+                            request->frame == 0u &&
+                            plan->image_frame_index == 0u &&
+                            info->stored_width == plan->dw &&
+                            info->stored_height == plan->dh;
+            plan->stream_path = native_stream ? 3u : 1u;
+            plan->stream_fallback =
+                native_stream
+                    ? 0u
+                    : ((view->source->kind == QWI_SOURCE_KIND_READER &&
+                        view->source->png_interlaced != 0u)
+                           ? 2u
+                           : 1u);
+            plan->stream_rows = native_stream ? (uint64_t)plan->dh : 0u;
+        }
+        plan->native_stream = native_stream;
+        if (plan->stream_path == 0u) {
+            plan->stream_path = native_stream ? 3u : 1u;
+        }
+        plan->base_working_bytes = base_working;
+        plan->decode_working_bytes = decode_working;
+    }
+    plan->flags = native_stream ? (uint32_t)QWI_VIEW_FLAG_NATIVE_REGION
+                                : (uint32_t)QWI_VIEW_FLAG_POST_CROP;
     if (scaled_w != (uint64_t)plan->dw || scaled_h != (uint64_t)plan->dh) {
         plan->flags |= (uint32_t)QWI_VIEW_FLAG_SCALED;
     }
-    if (apply && (info->flags & (uint32_t)QWI_SOURCE_FLAG_ORIENTATION_WILL_APPLY) != 0u) {
+    if (!native_stream && apply &&
+        (info->flags & (uint32_t)QWI_SOURCE_FLAG_ORIENTATION_WILL_APPLY) != 0u) {
         plan->flags |= (uint32_t)QWI_VIEW_FLAG_ORIENTATION_APPLIED;
     }
     plan->frame = frame;
 
     /* required bytes (the same numbers estimate reports and render uses) */
-    product = (uint64_t)plan->dec_w * (uint64_t)plan->dec_h; /* two uint32: fits */
-    if (view->source->decoded_bpp != 0u && product > UINT64_MAX / view->source->decoded_bpp) {
-        return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "budget.decoded",
-                         "the required decoded raster size overflows 64 bits");
+    source_cap = view->source->kind == QWI_SOURCE_KIND_READER
+                     ? qwi__browse_source_cap(view->context)
+                     : view->context->budget_source_bytes;
+    if (native_stream) {
+        decoded = 0u;
+        if (plan->decode_working_bytes == 0u) {
+            row_bits = (uint64_t)info->stored_width * (uint64_t)info->channels *
+                       (uint64_t)info->bit_depth;
+            if (row_bits == 0u || row_bits > (uint64_t)SIZE_MAX - 8u) {
+                return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "budget.working",
+                                 "the streaming row size overflows");
+            }
+            row_bytes = (row_bits + 7u) / 8u;
+            if (row_bytes > (uint64_t)SIZE_MAX / 3u) {
+                return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "budget.working",
+                                 "the streaming working estimate overflows");
+            }
+            plan->decode_working_bytes = 65536u + row_bytes + 1u + row_bytes * 2u;
+        }
+        working = plan->base_working_bytes + plan->decode_working_bytes;
+    } else {
+        product = (uint64_t)plan->dec_w * (uint64_t)plan->dec_h; /* two uint32: fits */
+        if (view->source->decoded_bpp != 0u &&
+            product > UINT64_MAX / view->source->decoded_bpp) {
+            return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "budget.decoded",
+                             "the required decoded raster size overflows 64 bits");
+        }
+        decoded = product * (uint64_t)view->source->decoded_bpp;
+        product = (uint64_t)plan->dw * (uint64_t)plan->dh;
+        if (product > UINT64_MAX / 4u) {
+            return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "budget.working",
+                             "the required working raster size overflows 64 bits");
+        }
+        if (plan->decode_working_bytes == 0u) {
+            plan->decode_working_bytes = product * 4u;
+        }
+        working = plan->base_working_bytes + plan->decode_working_bytes;
     }
-    decoded = product * (uint64_t)view->source->decoded_bpp;
-    product = (uint64_t)plan->dw * (uint64_t)plan->dh;
-    if (product > UINT64_MAX / 4u) {
-        return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "budget.working",
-                         "the required working raster size overflows 64 bits");
+    /* A reader-backed source without a native stream path is materialised in
+     * full before the buffer-based fallback decode.  That whole-file copy is
+     * session memory: reserve it (SOURCE) before any reader call and refuse
+     * when it cannot fit the session. */
+    if (!native_stream && view->source->kind == QWI_SOURCE_KIND_READER) {
+        source_bytes = view->source->total_size;
     }
-    working = product * 4u;
     product = (uint64_t)tile_w * (uint64_t)tile_h;
     if (product > UINT64_MAX / 4u) {
         return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "budget.output",
@@ -406,26 +780,56 @@ QwiStatus qwi__view_plan(QwiViewObj *view, const QwiViewRequest *request,
     plan->decoded_bytes = decoded;
     plan->working_bytes = working;
     plan->output_bytes = output;
+    plan->source_bytes = source_bytes;
+    if (source_bytes > UINT64_MAX - decoded ||
+        source_bytes + decoded > UINT64_MAX - working ||
+        source_bytes + decoded + working > UINT64_MAX - output) {
+        return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "budget.total",
+                         "the required session memory overflows 64 bits");
+    }
+    required_total = source_bytes + decoded + working + output;
 
     /* Budget pre-flight, before any full-frame decode or allocation:
-     * source -> decoded -> working -> output. */
-    if (view->source->info.total_bytes > view->context->budget_source_bytes) {
+     * source -> decoded -> working -> output -> session total.  For positional
+     * (reader-backed) sources the source cap is the effective browse cap:
+     * min(explicit max_encoded_bytes, explicit budget.max_source_bytes,
+     * QWI_BROWSE_DEFAULT_MAX_SOURCE_BYTES).  The source geometry (width,
+     * height, pixel count) is never checked here: streaming browse is allowed
+     * for images far above the editing max_pixels/max_dimension limits. */
+    if (view->source->info.total_bytes > source_cap) {
         return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "budget.source",
-                         "source of %llu bytes exceeds the budget.max_source_bytes %llu",
+                         "source of %llu bytes exceeds the browse source cap %llu",
                          (unsigned long long)view->source->info.total_bytes,
-                         (unsigned long long)view->context->budget_source_bytes);
+                         (unsigned long long)source_cap);
     }
-    if (decoded > view->context->budget_decoded_bytes) {
-        return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "budget.decoded",
-                         "required decoded bytes %llu exceed budget.max_decoded_bytes %llu",
-                         (unsigned long long)decoded,
-                         (unsigned long long)view->context->budget_decoded_bytes);
-    }
-    if (working > view->context->budget_working_bytes) {
-        return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "budget.working",
-                         "required working bytes %llu exceed budget.max_working_bytes %llu",
-                         (unsigned long long)working,
-                         (unsigned long long)view->context->budget_working_bytes);
+    /* M7: browse limits are separate from the editing limits.  For a reader
+     * (positional) source the default per-category caps are the session total
+     * budget, so a bounded full-frame fallback (e.g. a 6000x4000 interlaced
+     * PNG needing 96 MiB decoded + 96 MiB working) is admitted when the total
+     * fits.  An explicit QwiBudget category cap still applies unchanged.  Byte
+     * sources keep the M6 default caps derived from max_pixels. */
+    {
+        int reader_source = view->source->kind == QWI_SOURCE_KIND_READER;
+        uint64_t total_cap = view->context->budget_total_bytes != 0u
+                                 ? view->context->budget_total_bytes
+                                 : UINT64_MAX;
+        uint64_t decoded_cap = reader_source && view->context->budget_decoded_explicit == 0u
+                                   ? total_cap
+                                   : view->context->budget_decoded_bytes;
+        uint64_t working_cap = reader_source && view->context->budget_working_explicit == 0u
+                                   ? total_cap
+                                   : view->context->budget_working_bytes;
+
+        if (decoded > decoded_cap) {
+            return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "budget.decoded",
+                             "required decoded bytes %llu exceed budget.max_decoded_bytes %llu",
+                             (unsigned long long)decoded, (unsigned long long)decoded_cap);
+        }
+        if (working > working_cap) {
+            return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "budget.working",
+                             "required working bytes %llu exceed budget.max_working_bytes %llu",
+                             (unsigned long long)working, (unsigned long long)working_cap);
+        }
     }
     /* Output size against the context limits, then the output budget. */
     if (tile_w > view->context->max_dimension || tile_h > view->context->max_dimension) {
@@ -439,11 +843,33 @@ QwiStatus qwi__view_plan(QwiViewObj *view, const QwiViewRequest *request,
                          (unsigned long long)product,
                          (unsigned long long)view->context->max_pixels);
     }
-    if (output > view->context->budget_output_bytes) {
-        return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "budget.output",
-                         "required output bytes %llu exceed budget.max_output_bytes %llu",
-                         (unsigned long long)output,
-                         (unsigned long long)view->context->budget_output_bytes);
+    {
+        int reader_source = view->source->kind == QWI_SOURCE_KIND_READER;
+        uint64_t total_cap = view->context->budget_total_bytes != 0u
+                                 ? view->context->budget_total_bytes
+                                 : UINT64_MAX;
+        uint64_t output_cap = reader_source && view->context->budget_output_explicit == 0u
+                                  ? total_cap
+                                  : view->context->budget_output_bytes;
+        if (output > output_cap) {
+            return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "budget.output",
+                             "required output bytes %llu exceed budget.max_output_bytes %llu",
+                             (unsigned long long)output, (unsigned long long)output_cap);
+        }
+    }
+    if (view->context->budget_total_bytes != 0u &&
+        required_total > view->context->budget_total_bytes) {
+        return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "budget.total",
+                         "request needs %llu session bytes (source %llu, decoded %llu, working "
+                         "%llu, output %llu), above the total budget %llu%s",
+                         (unsigned long long)required_total,
+                         (unsigned long long)source_bytes, (unsigned long long)decoded,
+                         (unsigned long long)working, (unsigned long long)output,
+                         (unsigned long long)view->context->budget_total_bytes,
+                         native_stream ? ""
+                                       : "; no streaming path for this source/layout, so the "
+                                         "full-frame fallback is required and was refused "
+                                         "before any allocation");
     }
     return QWI_OK;
 }
@@ -494,9 +920,9 @@ QwiStatus qwi_view_create(QwiContext *context, const QwiSource *source,
                              "QwiViewOptions version is %u, library expects %u",
                              (unsigned)options->version, (unsigned)QWI_BROWSE_API_VERSION);
         }
-        if (options->flags != 0u) {
+        if ((options->flags & ~(uint32_t)QWI_VIEW_OPTION_NO_DEFAULT_CACHE) != 0u) {
             return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "argument.enum",
-                             "QwiViewOptions.flags must be 0 in this revision");
+                             "unknown QwiViewOptions flags %u", (unsigned)options->flags);
         }
         if (options_size == 36u) {
             /* M6-2 legacy layout: reserved[4] at offsets 20..35, cache=NULL, revision=0. */
@@ -506,6 +932,7 @@ QwiStatus qwi_view_create(QwiContext *context, const QwiSource *source,
             }
             opts.cache = NULL;
             opts.revision = 0u;
+            opts.flags = 0u;
         } else {
             if (options->reserved0 != 0u) {
                 return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT,
@@ -524,6 +951,7 @@ QwiStatus qwi_view_create(QwiContext *context, const QwiSource *source,
             }
             opts.cache = options->cache;
             opts.revision = options->revision;
+            opts.flags = options->flags;
         }
         opts.orientation = options->orientation;
         opts.colour_policy = options->colour_policy;
@@ -549,8 +977,143 @@ QwiStatus qwi_view_create(QwiContext *context, const QwiSource *source,
     view->generation = 0u;
     view->refs = 1u;
     view->cache = opts.cache;
+    view->flags = opts.flags;
     view->revision = opts.revision;
     resolved->refs++; /* the view keeps the immutable content alive */
+#if defined(QWI_HAVE_IMAGE_STREAM_PLAN)
+    /* M7: a reader-backed view owns one persistent stream session (bounded
+     * checkpoint index, reader adapter) reused by every request on this view.
+     * Its fixed session + index-limit bytes are reserved before the session is
+     * created and committed to QWI_ACCT_WORKING for the lifetime of the view.
+     * One view = one session: jobs on the same view are serialised by
+     * view->session_lock; different views use independent sessions. */
+    if (resolved->kind == QWI_SOURCE_KIND_READER) {
+        static const uint64_t fallback_guess = UINT64_C(512) * 1024u;
+        QwiViewLock *lock = (QwiViewLock *)calloc(1u, sizeof(*lock));
+        QwiStreamSession *session = NULL;
+        QwImagePixelsStreamRequest probe;
+        QwImagePixelsStreamPlan probe_plan;
+        QwiSourceReadContext pre_context;
+        QwImagePixelsReader pre_reader;
+        uint32_t dw = resolved->info.display_width != 0u ? resolved->info.display_width
+                                                         : resolved->info.stored_width;
+        uint32_t dh = resolved->info.display_height != 0u ? resolved->info.display_height
+                                                          : resolved->info.stored_height;
+        uint64_t reserved = 0u;
+        uint64_t base = 0u;
+        int pre_planned = 0;
+
+        if (lock == NULL) {
+            status = qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                               "out of memory allocating the view session lock");
+            qwi__view_unref(view);
+            return status;
+        }
+        qwi_view_lock_init(lock);
+
+        /* Tiny probe request (1x1 window at 0,0) used only for the fixed
+         * session/index cost; it never decodes. */
+        memset(&probe, 0, sizeof(probe));
+        qwimage_pixels_stream_request_init(&probe);
+        probe.frame_index = (uint32_t)QWIMAGE_PIXELS_DEFAULT_FRAME;
+        probe.width = 1u;
+        probe.height = 1u;
+        probe.out_width = 1u;
+        probe.out_height = 1u;
+        probe.orientation = (uint32_t)QWIMAGE_ORIENTATION_POLICY_RAW;
+        probe.sampling = (uint32_t)QWIMAGE_SAMPLE_NEAREST;
+
+        /* PNG and BMP can be planned without a session (allocation-free, no
+         * source reads), so the exact session+index reservation is admitted
+         * BEFORE the session is created.  Other formats need the session to
+         * report their cost; a bounded 512 KiB guess covers their create-time
+         * allocation, then the exact cost is admitted before any decode. */
+        memset(&probe_plan, 0, sizeof(probe_plan));
+        probe_plan.struct_size = sizeof(probe_plan);
+        qwi__source_make_reader(resolved, &pre_context, 1, &pre_reader);
+        if (dw != 0u && dh != 0u &&
+            qwimage_pixels_stream_plan_from(&pre_reader, NULL, &probe, &probe_plan) ==
+                QW_STATUS_OK) {
+            base = probe_plan.session_bytes + probe_plan.index_limit_bytes;
+            pre_planned = 1;
+        } else {
+            base = fallback_guess;
+        }
+        if (base != 0u && qwi__memory_admit_total(context, base, 1) != QWI_OK) {
+            status = qwi__last_status();
+            qwi_view_lock_destroy(lock);
+            free(lock);
+            qwi__view_unref(view);
+            return status;
+        }
+        reserved = base;
+        status = qwi__stream_session_create(resolved, &session);
+        if (status != QWI_OK) {
+            if (reserved != 0u) {
+                qwi__memory_unreserve(context, reserved);
+            }
+            qwi_view_lock_destroy(lock);
+            free(lock);
+            qwi__view_unref(view);
+            return status;
+        }
+        if (pre_planned == 0) {
+            memset(&probe_plan, 0, sizeof(probe_plan));
+            probe_plan.struct_size = sizeof(probe_plan);
+            if (dw != 0u && dh != 0u &&
+                qwi__stream_session_plan(session, &probe, &probe_plan) == QW_STATUS_OK) {
+                base = probe_plan.session_bytes + probe_plan.index_limit_bytes;
+            } else {
+                base = 0u;
+            }
+        }
+        /* A layout/format with no native stream at all (format not native,
+         * interlaced, or a frame kind that cannot stream) never uses the
+         * session: release it so a bounded full-decode fallback does not pay
+         * for an unused index.  Orientation fallbacks keep the session (the
+         * format streams, only this request needs rotation). */
+        if (probe_plan.supported == 0u &&
+            !(probe_plan.fallback == 4u && resolved->info.orientation >= 2u)) {
+            qwi__stream_session_release(session);
+            session = NULL;
+            if (reserved != 0u) {
+                qwi__memory_unreserve(context, reserved);
+                reserved = 0u;
+            }
+            base = 0u;
+            /* Keep the per-view lock: it also protects the frame-info cache
+             * used by multi-frame/multi-page fallback sources. */
+            view->session_lock = lock;
+        }
+        if (session != NULL) {
+            if (base < session->session_bytes) {
+                base = session->session_bytes;
+            }
+            if (base > reserved) {
+                uint64_t extra = base - reserved;
+                if (qwi__memory_admit_total(context, extra, 1) != QWI_OK) {
+                    status = qwi__last_status();
+                    qwi__stream_session_release(session);
+                    qwi__memory_unreserve(context, reserved);
+                    qwi_view_lock_destroy(lock);
+                    free(lock);
+                    qwi__view_unref(view);
+                    return status;
+                }
+                reserved += extra;
+            } else if (reserved > base) {
+                qwi__memory_unreserve(context, reserved - base);
+                reserved = base;
+            }
+            if (base != 0u) {
+                qwi__memory_commit(context, QWI_ACCT_WORKING, base);
+            }
+            view->session = session;
+            view->session_lock = lock;
+            view->session_reserved = base;
+        }
+    }
+#endif
     handle = qwi__handle_new(context, QWI_HANDLE_VIEW, view);
     if (handle == NULL) {
         status = qwi__last_status();
@@ -564,8 +1127,16 @@ QwiStatus qwi_view_create(QwiContext *context, const QwiSource *source,
 
 void qwi_view_release(QwiView *view)
 {
+    QwiContext *context = NULL;
+
     qwi__error_reset("qwi_view_release");
+    if (view != NULL) {
+        context = ((QwiHandle *)(uintptr_t)view)->context;
+    }
     qwi__release_handle(view, QWI_HANDLE_VIEW);
+    if (context != NULL) {
+        qwi__cache_drain_deferred(context);
+    }
 }
 
 QwiStatus qwi_view_estimate(const QwiView *view, const QwiViewRequest *request,
@@ -619,6 +1190,55 @@ QwiStatus qwi_view_estimate(const QwiView *view, const QwiViewRequest *request,
     return QWI_OK;
 }
 
+QwiStatus qwi_view_path(const QwiView *view, const QwiViewRequest *request,
+                        QwiViewPath *out_path)
+{
+    QwiViewObj *resolved;
+    QwiViewPlan plan;
+    QwiStatus status;
+
+    qwi__error_reset("qwi_view_path");
+    if (out_path == NULL) {
+        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT,
+                         "argument.null",
+                         "qwi_view_path requires a non-NULL QwiViewPath");
+    }
+    status = qwi_view_out_header(out_path, sizeof(*out_path));
+    if (status != QWI_OK) {
+        return status;
+    }
+    resolved = (QwiViewObj *)qwi__resolve_handle(view, QWI_HANDLE_VIEW);
+    if (resolved == NULL) {
+        memset(out_path, 0, sizeof(*out_path));
+        return qwi__last_status();
+    }
+    status = qwi__view_plan(resolved, request, &plan);
+    if (status != QWI_OK) {
+        memset(out_path, 0, sizeof(*out_path));
+        return status;
+    }
+    memset(out_path, 0, sizeof(*out_path));
+    out_path->struct_size = (uint32_t)sizeof(*out_path);
+    out_path->version = (uint32_t)QWI_BROWSE_API_VERSION;
+    out_path->working_bytes = plan.working_bytes;
+    out_path->output_bytes = plan.output_bytes;
+    out_path->scan_rows = plan.native_stream ? plan.stream_rows : 0u;
+    if (plan.native_stream) {
+        out_path->path = plan.stream_path != 0u ? plan.stream_path : 3u;
+        out_path->fallback = 0u;
+        out_path->native_region = out_path->path == 2u ? 1u : 0u;
+    } else {
+        out_path->path = 1u; /* full decode then crop/scale */
+        /* QwImagePixelsStreamFallback reason reported by the stream plan:
+         * 1 format/layout not natively streamable, 2 interlaced, 3 frame kind,
+         * 4 orientation, 5/6 budget, 7 unsupported.  Older Image installs
+         * report 2 for interlaced PNG detected from the IHDR, else 1. */
+        out_path->fallback = plan.stream_fallback != 0u ? plan.stream_fallback : 1u;
+        out_path->native_region = 0u;
+    }
+    return QWI_OK;
+}
+
 static void qwi_view_result_fill(QwiViewResult *out_result, uint64_t generation,
                                  const QwiViewPlan *plan, const QwiViewRequest *request,
                                  uint32_t flags, uint64_t decoded_bytes,
@@ -638,220 +1258,4 @@ static void qwi_view_result_fill(QwiViewResult *out_result, uint64_t generation,
     out_result->cache_bytes = cache_bytes;
 }
 
-/* Execute an already-validated plan: cache lookup -> decode+map (or cache
- * store).  The caller has bumped the view generation (sync render) or the
- * submit did (job); generation is the value reported in the result. */
-QwiStatus qwi__view_execute(QwiViewObj *view, const QwiViewRequest *request,
-                            const QwiViewPlan *plan, uint64_t generation,
-                            QwImagePixelsCancelFn cancel, void *cancel_context,
-                            QwiBuffer **out_buffer, QwiViewResult *out_result)
-{
-    QwiStatus status;
-    QwiCacheKey key;
-    int cacheable = 0;
-    uint8_t *cached_pixels = NULL;
-    size_t cached_size = 0u;
-    uint64_t cache_bytes = 0u;
-    QwImagePixels image;
-    QwImagePixelsStats stats;
-    uint8_t *pixels;
-    size_t out_size;
-    uint32_t ox, oy;
-    int64_t origin_x, origin_y;
-    QwiBuffer *buffer;
-
-    if (out_result != NULL) {
-        memset(out_result, 0, sizeof(*out_result));
-    }
-    if (view->cache != NULL &&
-        (view->source->info.flags & (uint32_t)QWI_SOURCE_FLAG_CONTENT_TAG_KNOWN) != 0u) {
-        QwiHandle *cache_handle = (QwiHandle *)(uintptr_t)view->cache;
-        if (cache_handle->kind == (uint32_t)QWI_HANDLE_CACHE && cache_handle->released == 0u &&
-            cache_handle->payload != NULL) {
-            memset(&key, 0, sizeof(key));
-            key.content_tag = view->source->info.content_tag;
-            key.total_size = view->source->info.total_bytes;
-            key.revision = view->revision;
-            key.frame = request->frame;
-            key.orientation = view->orientation;
-            key.colour_policy = view->colour_policy;
-            key.kind = 1u;
-            key.scale_num = request->scale_num;
-            key.scale_den = request->scale_den;
-            key.viewport_w = request->viewport_width;
-            key.viewport_h = request->viewport_height;
-            key.tile_x = plan->tile_x;
-            key.tile_y = plan->tile_y;
-            key.tile_w = plan->tile_w;
-            key.tile_h = plan->tile_h;
-            key.origin_x = request->origin_x_q32;
-            key.origin_y = request->origin_y_q32;
-            cacheable = 1;
-            if (qwi__cache_lookup(view->cache, &key, &cached_pixels, &cached_size) != 0) {
-                buffer = NULL;
-                if (cached_pixels != NULL) {
-                    buffer = qwi__buffer_new(view->context, cached_pixels, cached_size,
-                                             (uint32_t)QWI_BUFFER_RGBA8, plan->tile_w,
-                                             plan->tile_h, free, cached_pixels);
-                }
-                if (buffer == NULL) {
-                    if (out_result != NULL) {
-                        memset(out_result, 0, sizeof(*out_result));
-                    }
-                    return qwi__last_status();
-                }
-                qwi__acct_counter(view->context, QWI_ACCT_CTR_COPY, 1u);
-                *out_buffer = buffer;
-                if (out_result != NULL) {
-                    qwi_view_result_fill(out_result, generation, plan, request,
-                                         plan->flags | (uint32_t)QWI_VIEW_FLAG_FROM_CACHE, 0u, 0u,
-                                         (uint64_t)cached_size);
-                }
-                return QWI_OK;
-            }
-        }
-    }
-
-    memset(&image, 0, sizeof(image));
-    memset(&stats, 0, sizeof(stats));
-    qwi__acct_add(view->context, QWI_ACCT_DECODED, plan->decoded_bytes);
-    qwi__acct_add(view->context, QWI_ACCT_WORKING, plan->working_bytes);
-    qwi__acct_counter(view->context, QWI_ACCT_CTR_DECODE, 1u);
-    status = qwi__source_view_decode(view->source, plan->image_frame_index, plan->dw, plan->dh,
-                                     plan->apply_orientation, cancel, cancel_context, &image,
-                                     &stats);
-    if (status != QWI_OK) {
-        qwi__acct_sub(view->context, QWI_ACCT_DECODED, plan->decoded_bytes);
-        qwi__acct_sub(view->context, QWI_ACCT_WORKING, plan->working_bytes);
-        if (out_result != NULL) {
-            memset(out_result, 0, sizeof(*out_result));
-        }
-        return status;
-    }
-    if (image.format != (int)QWIMAGE_PIXEL_RGBA32 || image.pixels == NULL ||
-        image.width != plan->dw || image.height != plan->dh) {
-        qwimage_pixels_release(&image);
-        qwi__acct_sub(view->context, QWI_ACCT_DECODED, plan->decoded_bytes);
-        qwi__acct_sub(view->context, QWI_ACCT_WORKING, plan->working_bytes);
-        if (out_result != NULL) {
-            memset(out_result, 0, sizeof(*out_result));
-        }
-        return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
-                         "the full-frame decode did not return the expected RGBA32 raster");
-    }
-
-    out_size = (size_t)plan->output_bytes;
-    pixels = (uint8_t *)malloc(out_size != 0u ? out_size : 1u);
-    if (pixels == NULL) {
-        qwimage_pixels_release(&image);
-        qwi__acct_sub(view->context, QWI_ACCT_DECODED, plan->decoded_bytes);
-        qwi__acct_sub(view->context, QWI_ACCT_WORKING, plan->working_bytes);
-        if (out_result != NULL) {
-            memset(out_result, 0, sizeof(*out_result));
-        }
-        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                         "out of memory allocating the view tile (%zu bytes)", out_size);
-    }
-    memset(pixels, 0, out_size);
-
-    origin_x = qwi_floor_q32(request->origin_x_q32) + (int64_t)plan->tile_x;
-    origin_y = qwi_floor_q32(request->origin_y_q32) + (int64_t)plan->tile_y;
-    for (oy = 0u; oy < plan->tile_h; ++oy) {
-        uint8_t *dst_row = pixels + (size_t)oy * (size_t)plan->tile_w * 4u;
-        int64_t sy = origin_y + (int64_t)oy;
-        uint32_t dy = 0u;
-        int y_inside = sy >= 0 && (uint64_t)sy < plan->sh;
-        if (y_inside) {
-            uint64_t a = (uint64_t)(2 * sy + 1);
-            dy = (uint32_t)qwi_muldiv_cap(a, (uint64_t)request->scale_den,
-                                          2u * (uint64_t)request->scale_num,
-                                          (uint64_t)plan->dh - 1u);
-        }
-        for (ox = 0u; ox < plan->tile_w; ++ox) {
-            int64_t sx = origin_x + (int64_t)ox;
-            uint32_t dx;
-            if (!y_inside || sx < 0 || (uint64_t)sx >= plan->sw) {
-                continue; /* stays transparent black (0,0,0,0) */
-            }
-            dx = (uint32_t)qwi_muldiv_cap((uint64_t)(2 * sx + 1), (uint64_t)request->scale_den,
-                                          2u * (uint64_t)request->scale_num,
-                                          (uint64_t)plan->dw - 1u);
-            memcpy(dst_row + (size_t)ox * 4u,
-                   image.pixels + (size_t)dy * image.stride + (size_t)dx * 4u, 4u);
-            qwi__acct_counter(view->context, QWI_ACCT_CTR_COPY, 1u);
-        }
-    }
-    qwimage_pixels_release(&image);
-    qwi__acct_sub(view->context, QWI_ACCT_DECODED, plan->decoded_bytes);
-    qwi__acct_sub(view->context, QWI_ACCT_WORKING, plan->working_bytes);
-
-    if (cacheable) {
-        cache_bytes = qwi__cache_store(view->cache, &key, pixels, out_size);
-    }
-    buffer = qwi__buffer_new(view->context, pixels, out_size, (uint32_t)QWI_BUFFER_RGBA8,
-                             plan->tile_w, plan->tile_h, free, pixels);
-    if (buffer == NULL) {
-        if (out_result != NULL) {
-            memset(out_result, 0, sizeof(*out_result));
-        }
-        return qwi__last_status(); /* qwi__buffer_new releases the bytes */
-    }
-    *out_buffer = buffer;
-    if (out_result != NULL) {
-        qwi_view_result_fill(out_result, generation, plan, request, plan->flags,
-                             (uint64_t)stats.decoded_bytes, plan->working_bytes, cache_bytes);
-    }
-    return QWI_OK;
-}
-
-QwiStatus qwi_view_render(QwiView *view, const QwiViewRequest *request,
-                          QwiBuffer **out_buffer, QwiViewResult *out_result)
-{
-    QwiViewObj *resolved;
-    QwiViewPlan plan;
-    QwiStatus status;
-    uint64_t generation;
-
-    qwi__error_reset("qwi_view_render");
-    if (out_buffer == NULL) {
-        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "argument.null",
-                         "qwi_view_render requires a non-NULL out_buffer");
-    }
-    *out_buffer = NULL;
-    if (out_result != NULL) {
-        status = qwi_view_out_header(out_result, sizeof(*out_result));
-        if (status != QWI_OK) {
-            return status;
-        }
-    }
-    resolved = (QwiViewObj *)qwi__resolve_handle(view, QWI_HANDLE_VIEW);
-    if (resolved == NULL) {
-        if (out_result != NULL) {
-            memset(out_result, 0, sizeof(*out_result));
-        }
-        return qwi__last_status();
-    }
-    if (qwi__context_is_shutdown(resolved->context)) {
-        if (out_result != NULL) {
-            memset(out_result, 0, sizeof(*out_result));
-        }
-        return qwi__fail_context_closed();
-    }
-    generation = qwi__atomic_inc64(&resolved->generation);
-    status = qwi__view_plan(resolved, request, &plan);
-    if (status != QWI_OK) {
-        if (out_result != NULL) {
-            memset(out_result, 0, sizeof(*out_result));
-        }
-        return status;
-    }
-    if ((request->flags & (uint32_t)QWI_VIEW_REQUEST_PREFETCH) != 0u) {
-        if (out_result != NULL) {
-            memset(out_result, 0, sizeof(*out_result));
-        }
-        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "argument.enum",
-                         "QWI_VIEW_REQUEST_PREFETCH is only valid for qwi_executor_submit");
-    }
-    return qwi__view_execute(resolved, request, &plan, generation, NULL, NULL, out_buffer,
-                             out_result);
-}
+#include "qwi_view_render.inc"
