@@ -5,7 +5,7 @@
 // the public Dart contract.  No native pointer is
 // exposed: callers work with Dart strings, records and Uint8List values only.
 //
-// Concurrency/lifetime notes (ABI 1, package 0.2.0):
+// Concurrency/lifetime notes (ABI 1, package 0.3.0):
 //   * The native calls run on the calling isolate and are wrapped in Future
 //     so callers can await them; they are not yet offloaded to a worker
 //     isolate.  Do not call methods of the same runtime concurrently from
@@ -21,10 +21,14 @@
 import 'dart:ffi';
 import 'dart:typed_data';
 
+import 'browse.dart';
 import 'constants.dart';
 import 'errors.dart';
 import 'ffi_bindings.dart';
+import 'jobs.dart';
 import 'limits.dart';
+import 'timeline.dart';
+import 'view.dart';
 
 /// The Dart contract: an instance as exposed by [ImageSnapshot.instances].
 /// `id` and `resource` are project-local identities; `resource` equality means
@@ -337,6 +341,11 @@ class QuirewiseImageRuntime implements QuirewiseImage {
   final QuirewiseNativeLibrary _native;
   final Set<_QwiImageProject> _projects = <_QwiImageProject>{};
   final Set<_QwiImageSnapshot> _snapshots = <_QwiImageSnapshot>{};
+  final Set<ImageInput> _inputs = <ImageInput>{};
+  final Set<ImageView> _views = <ImageView>{};
+  final Set<ImageCache> _caches = <ImageCache>{};
+  final Set<ImageExecutor> _executors = <ImageExecutor>{};
+  final Set<ImageTimeline> _timelines = <ImageTimeline>{};
   bool _closed = false;
 
   /// Load the native library at the explicit [libraryPath] and create a
@@ -415,6 +424,183 @@ class QuirewiseImageRuntime implements QuirewiseImage {
     return ImagePreview._(this, handle, count);
   }
 
+  // -------------------------------------------------------------------------
+  // M6 read-only browse surface (qwi_browse.h).  Requires a library built
+  // with the appended browse symbols; a pre-M6 library still loads and every
+  // pre-M6 method keeps working, while these methods throw
+  // ImageFailure.unsupported / detail "capability.missing".
+  // -------------------------------------------------------------------------
+
+  /// Classifies [encoded] content without decoding pixels: returns the
+  /// verdict (unknown / supported / knownUnsupported / corrupt) and the
+  /// parse-only facts in one [ImageSourceInfo].  The native call is
+  /// `qwi_probe_bytes`; it always reports a classification (also for
+  /// malformed input) and never allocates pixel rasters.
+  Future<ImageSourceInfo> probe(Uint8List encoded) async {
+    _ensureOpen('probe');
+    return _native.probeBytes(encoded);
+  }
+
+  /// Opens a read-only browse source over a copied [encoded] input
+  /// (`qwi_source_open_bytes`).  The bytes are copied before this Future
+  /// returns control to the caller.  Only supported content opens; unknown,
+  /// known-unsupported or corrupt input throws [ImageSdkException]
+  /// (`unsupported`/`malformed`) with the stable `probe.*` detail.
+  Future<ImageInput> openInput(Uint8List encoded) async {
+    _ensureOpen('openInput');
+    final Pointer<QwiSource> pointer = _native.openSourceBytes(encoded);
+    final ImageInput input = ImageInput._(this, pointer);
+    _inputs.add(input);
+    return input;
+  }
+
+  /// Opens a read-only browse source backed by a positional reader
+  /// (`qwi_source_open_readat`).  [readAt] is called synchronously on the
+  /// calling isolate with the logical [offset] and a destination buffer to
+  /// fill; it returns the number of bytes supplied (`0..destination.length`).
+  /// A short read inside the declared range is a native IO/corrupt error.
+  ///
+  /// The reader closure and its native callback stay alive until the returned
+  /// [ImageInput] is closed (or the runtime closes).  A reader-backed source is
+  /// not shareable with `shareTo` (native `source.not_shareable`).
+  Future<ImageInput> openInputReadAt({
+    required int totalSize,
+    required ImageReadAt readAt,
+  }) async {
+    _ensureOpen('openInputReadAt');
+    RangeError.checkNotNegative(totalSize, 'totalSize');
+    final NativeCallable<QwiReadAtC> callable =
+        NativeCallable<QwiReadAtC>.isolateLocal(
+      (Pointer<Void> user, int offset, Pointer<Uint8> destination, int size) {
+        try {
+          final Uint8List buffer = destination.asTypedList(size);
+          final int written = readAt(offset, buffer);
+          if (written <= 0) return 0;
+          return written > size ? size : written;
+        } catch (_) {
+          return 0;
+        }
+      },
+      exceptionalReturn: 0,
+    );
+    try {
+      final Pointer<QwiSource> pointer =
+          _native.openSourceReadAt(totalSize, callable.nativeFunction, nullptr);
+      final ImageInput input = ImageInput._(this, pointer, readAt: callable);
+      _inputs.add(input);
+      return input;
+    } catch (_) {
+      callable.close();
+      rethrow;
+    }
+  }
+
+  /// Static per-format browse capability record for a canonical format id
+  /// (`qwi_format_capabilities`), e.g. "png", "apng", "jpg", "gif", "webp",
+  /// "tiff".  Unknown format -> [ImageFailure.notFound] / `format.unknown`.
+  /// Per-input facts (dimensions, sequence, alpha limitation) come from
+  /// [probe] / [ImageInput.info], never from this table.
+  ImageFormatCapabilities formatCapabilities(String format) {
+    _ensureOpen('formatCapabilities');
+    return _native.formatCapabilities(format);
+  }
+
+  /// Sets the context budget caps for the M6-2 view API
+  /// (`qwi_context_set_budget`, see [ImageBudget]).
+  ///
+  /// A zero field restores that category's default/inherited cap; a non-zero
+  /// field tightens it.  A value above the context hard ceiling fails with
+  /// [ImageFailure.outOfRange] and detail `budget.<category>` and changes
+  /// nothing.  The call is atomic.  View operations check the effective caps
+  /// before any full-frame decode: a request that would exceed a cap fails
+  /// with [ImageFailure.tooLarge] and detail `budget.<category>`, publishes no
+  /// pixels, and leaves the handle usable for a smaller request or after a
+  /// later [setBudget] call.
+  ///
+  /// Requires the M6-2 view/budget symbols: on a library without them this
+  /// throws [ImageFailure.unsupported] with detail `capability.missing`.
+  Future<void> setBudget(ImageBudget budget) async {
+    _ensureOpen('setBudget');
+    _native.contextSetBudget(budget);
+  }
+
+  // -------------------------------------------------------------------------
+  // M6-3 async job / output cache / accounting surface.  The synchronous
+  // wrappers below call the native executor/job/cache/accounting functions;
+  // QuirewiseBrowseSession (see async.dart) runs them inside its worker
+  // isolate with this same public API.
+  // -------------------------------------------------------------------------
+
+  /// Creates a context-owned bounded LRU output cache (`qwi_cache_create`).
+  ///
+  /// [maxBytes] 0 disables retention (no cache entries); a positive value is
+  /// the byte cap.  [maxEntries] 0 = no count cap; [maxEntryBytes] 0 = no
+  /// separate per-entry cap.  Attach it to a view with
+  /// `ImageInput.createView(cache: ..., revision: ...)`.
+  ImageCache createCache(
+      {int maxBytes = 0, int maxEntries = 0, int maxEntryBytes = 0}) {
+    _ensureOpen('createCache');
+    if (maxBytes < 0 || maxEntries < 0 || maxEntryBytes < 0) {
+      throw ArgumentError.value(
+          '($maxBytes, $maxEntries, $maxEntryBytes)', 'cache options', 'must be non-negative');
+    }
+    final Pointer<QwiCache> pointer = _native.cacheCreate(
+        maxBytes: maxBytes, maxEntries: maxEntries, maxEntryBytes: maxEntryBytes);
+    final ImageCache cache = ImageCache._(this, pointer);
+    _caches.add(cache);
+    return cache;
+  }
+
+  /// Creates an executor with a private native worker pool (`qwi_executor_create`).
+  ///
+  /// [workers] 0 = default 1 (1..64); [queueDepth] 0 = default 32 (1..4096);
+  /// [prefetch] is OFF by default; [maxLiveJobs] 0 = inherit the context
+  /// budget / worker+queue default.  Exceeding a live-jobs/queue cap at submit
+  /// is [ImageFailure.tooLarge] / `budget.live_jobs`; invalid option counts
+  /// are `outOfRange` / `executor.options`.
+  ImageExecutor createExecutor(
+      {int workers = 1,
+      int queueDepth = 32,
+      bool prefetch = false,
+      int maxLiveJobs = 0}) {
+    _ensureOpen('createExecutor');
+    if (workers < 0 || queueDepth < 0 || maxLiveJobs < 0) {
+      throw ArgumentError.value(
+          '($workers, $queueDepth, $maxLiveJobs)', 'executor options', 'must be non-negative');
+    }
+    final Pointer<QwiExecutor> pointer = _native.executorCreate(
+        workerCount: workers,
+        queueDepth: queueDepth,
+        prefetchEnabled: prefetch,
+        maxLiveJobs: maxLiveJobs);
+    final ImageExecutor executor = ImageExecutor._(this, pointer);
+    _executors.add(executor);
+    return executor;
+  }
+
+  /// Per-context live/peak byte categories, counters and the scratch-unknown
+  /// flag (`qwi_context_accounting`).  Safe to call while native workers run
+  /// (from the thread that owns the context); Dart-side copies are counted
+  /// separately by [QuirewiseBrowseSession].
+  ImageAccounting accounting() {
+    _ensureOpen('accounting');
+    return _native.contextAccounting();
+  }
+
+  /// Shuts the native context down (`qwi_context_shutdown`): refuses ALL new
+  /// work with `closed` / `context.closed`, cancels all queued and in-flight
+  /// jobs and waits up to [timeoutMs] for the workers to stop.  Returns true
+  /// when drained, false on timeout (repeatable).  Queries, stats, wait/poll/
+  /// result, cancel and release stay usable.  The Dart runtime stays usable
+  /// for those queries until [close].
+  bool shutdown({int timeoutMs = 0}) {
+    _ensureOpen('shutdown');
+    if (timeoutMs < 0 || timeoutMs > 0xffffffff) {
+      throw ArgumentError.value(timeoutMs, 'timeoutMs', 'must fit an unsigned 32-bit timeout');
+    }
+    return _native.contextShutdown(timeoutMs);
+  }
+
   @override
   Future<ImageProject> openBytes(Uint8List encoded) async {
     _ensureOpen('openBytes');
@@ -453,6 +639,22 @@ class QuirewiseImageRuntime implements QuirewiseImage {
       return;
     }
     _closed = true;
+    for (final ImageExecutor executor in _executors.toList(growable: false)) {
+      executor._closeFromRuntime();
+    }
+    _executors.clear();
+    for (final ImageCache cache in _caches.toList(growable: false)) {
+      cache._closeFromRuntime();
+    }
+    _caches.clear();
+    for (final ImageTimeline timeline in _timelines.toList(growable: false)) {
+      timeline._closeFromRuntime();
+    }
+    _timelines.clear();
+    for (final ImageView view in _views.toList(growable: false)) {
+      view._closeFromRuntime();
+    }
+    _views.clear();
     for (final _QwiImageSnapshot snapshot
         in _snapshots.toList(growable: false)) {
       snapshot._closeFromRuntime();
@@ -463,6 +665,10 @@ class QuirewiseImageRuntime implements QuirewiseImage {
       project._closeFromRuntime();
     }
     _projects.clear();
+    for (final ImageInput input in _inputs.toList(growable: false)) {
+      input._closeFromRuntime();
+    }
+    _inputs.clear();
     _native.close();
   }
 }
@@ -793,5 +999,817 @@ final class ImagePreview {
   Future<void> close() async {
     if (!isClosed) _runtime._native.releasePreview(_handle);
     _closed = true;
+  }
+}
+
+/// M6 read-only browse source (native opaque `QwiSource`).
+///
+/// Obtained from [QuirewiseImageRuntime.openInput] (copied bytes) or
+/// [QuirewiseImageRuntime.openInputReadAt] (positional reader).  It is
+/// context-owned: [close] is idempotent, closing the runtime closes every
+/// source it still tracks, and every method after close throws an
+/// [ImageSdkException] with code [ImageFailure.closed].
+///
+/// The M6-1 browse calls run synchronously on the calling isolate inside
+/// these Future-returning wrappers (the asynchronous executor surface arrives
+/// with the M6-3 API).  Input bytes are copied before the opening Future
+/// returns; every returned raster is a Dart-owned `Uint8List` copy.
+final class ImageInput {
+  ImageInput._(this._runtime, Pointer<QwiSource> pointer,
+      {NativeCallable<QwiReadAtC>? readAt})
+      : _pointer = pointer,
+        _readAt = readAt;
+
+  final QuirewiseImageRuntime _runtime;
+  Pointer<QwiSource>? _pointer;
+  NativeCallable<QwiReadAtC>? _readAt;
+  bool _closed = false;
+
+  /// True once this source was closed (or its runtime was closed).
+  bool get isClosed => _closed || _runtime.isClosed;
+
+  void _ensureUsable(String operation) {
+    if (_closed || _pointer == null) {
+      throw ImageSdkError.closed(operation, 'the image input');
+    }
+    if (_runtime._closed) {
+      throw ImageSdkError.closed(operation, 'the image runtime');
+    }
+  }
+
+  Pointer<QwiSource> get _native {
+    final Pointer<QwiSource>? pointer = _pointer;
+    if (_closed || pointer == null) {
+      throw ImageSdkError.closed('input', 'the image input');
+    }
+    return pointer;
+  }
+
+  /// Parse-only facts about this source (format, dimensions, orientation,
+  /// sequence counts, flags, operations, limitations) plus the handle-local
+  /// requested/read byte counters.  Never decodes pixels.
+  Future<ImageSourceInfo> info() async {
+    _ensureUsable('input.info');
+    return _runtime._native.sourceInfo(_native);
+  }
+
+  /// Per-index frame/page/layer facts without decoding pixels.  An index
+  /// outside `0 .. frameCount-1` fails with [ImageFailure.outOfRange] and
+  /// detail `frame.index`.
+  Future<ImageFrameInfo> frameInfo(int index) async {
+    _ensureUsable('input.frameInfo');
+    if (index < 0 || index > 0xffffffff) {
+      throw ImageSdkError(
+        code: ImageFailure.outOfRange,
+        operation: 'input.frameInfo',
+        message: 'frame index $index is outside the addressable range '
+            '0 .. frameCount-1',
+        detail: 'frame.index',
+        status: qwiEOutOfRange,
+        statusName: 'out_of_range',
+      );
+    }
+    return _runtime._native.sourceFrameInfo(_native, index);
+  }
+
+  /// Produces a thumbnail: fit inside the box on display-oriented dimensions,
+  /// never upscaled, NEAREST centre-sampled, straight RGBA8.
+  ///
+  /// [boxWidth]/[boxHeight]: one zero takes the other side's value (square
+  /// box); both zero fails with [ImageFailure.outOfRange] / `thumbnail.box`.
+  /// [frame] is the SDK-addressable index (a separate cover is index 0).
+  /// [orientation] defaults to [ImageOrientationPolicy.apply] (display
+  /// pixels; EXIF orientation applied once); [ImageOrientationPolicy.stored]
+  /// keeps stored pixels.  Only the nearest interpolation and the codec
+  /// RGBA8 colour policy are implemented in this ABI revision.
+  ///
+  /// [requireAlphaExact] requests that a decoder limitation which flattens
+  /// source alpha (GIF transparency, RGBA TIFF) is rejected: the call fails
+  /// with [ImageFailure.unsupported] / `alpha.unsupported`.  Without it the
+  /// flattened result is returned but [ImageThumbnail.alphaNotPreserved] is
+  /// set — it is never hidden.
+  Future<ImageThumbnail> thumbnail({
+    int boxWidth = 0,
+    int boxHeight = 0,
+    int frame = 0,
+    ImageOrientationPolicy orientation = ImageOrientationPolicy.apply,
+    ImageThumbnailInterpolation interpolation =
+        ImageThumbnailInterpolation.nearest,
+    bool requireAlphaExact = false,
+  }) async {
+    _ensureUsable('input.thumbnail');
+    if (boxWidth < 0 || boxWidth > 0xffffffff || boxHeight < 0 ||
+        boxHeight > 0xffffffff) {
+      throw ImageSdkError(
+        code: ImageFailure.outOfRange,
+        operation: 'input.thumbnail',
+        message: 'thumbnail box ($boxWidth x $boxHeight) must fit 32-bit '
+            'pixel sizes',
+        detail: 'thumbnail.box',
+        status: qwiEOutOfRange,
+        statusName: 'out_of_range',
+      );
+    }
+    if (frame < 0 || frame > 0xffffffff) {
+      throw ImageSdkError(
+        code: ImageFailure.outOfRange,
+        operation: 'input.thumbnail',
+        message: 'frame index $frame is outside the addressable range '
+            '0 .. frameCount-1',
+        detail: 'frame.index',
+        status: qwiEOutOfRange,
+        statusName: 'out_of_range',
+      );
+    }
+    final int orientationCode = switch (orientation) {
+      ImageOrientationPolicy.apply => qwiOrientationApply,
+      ImageOrientationPolicy.stored => qwiOrientationStored,
+      ImageOrientationPolicy.unknown => throw ArgumentError.value(
+          orientation, 'orientation', 'unknown orientation policy'),
+    };
+    final int interpolationCode = switch (interpolation) {
+      ImageThumbnailInterpolation.nearest => qwiThumbNearest,
+      ImageThumbnailInterpolation.unknown => throw ArgumentError.value(
+          interpolation, 'interpolation', 'unknown interpolation'),
+    };
+    return _runtime._native.sourceThumbnail(
+      _native,
+      boxWidth: boxWidth,
+      boxHeight: boxHeight,
+      frame: frame,
+      orientation: orientationCode,
+      interpolation: interpolationCode,
+      colourPolicy: qwiColourCodecRgba8,
+      requireAlphaExact: requireAlphaExact,
+    );
+  }
+
+  /// Shares this copied-bytes source into [target]'s context: the new handle
+  /// has independent counters and keeps working after the original context is
+  /// released.  Only copied-byte sources can be shared; a positional-reader
+  /// source fails with [ImageFailure.unsupported] / `source.not_shareable`.
+  Future<ImageInput> shareTo(QuirewiseImageRuntime target) async {
+    _ensureUsable('input.shareTo');
+    target._ensureOpen('input.shareTo');
+    final Pointer<QwiSource> shared =
+        _runtime._native.sourceShareTo(_native, target._native);
+    final ImageInput input = ImageInput._(target, shared);
+    target._inputs.add(input);
+    return input;
+  }
+
+  /// Creates a read-only box/view handle over this source (`qwi_view_create`).
+  ///
+  /// [orientation] selects display pixels ([ImageOrientationPolicy.apply],
+  /// the default: EXIF orientation applied once where the decoder does not
+  /// already return upright pixels) or stored pixels
+  /// ([ImageOrientationPolicy.stored]).  The view keeps this source's
+  /// immutable content alive: closing the input (or its runtime) after
+  /// creation does not invalidate a view that is still open.  The view is
+  /// context-owned; close it with [ImageView.close] or by closing the runtime.
+  ///
+  /// M6-3: [cache] optionally attaches a context output cache (must belong to
+  /// this runtime and be open); [revision] is the caller revision/token
+  /// included in the cache key (default 0).  Without a cache the view behaves
+  /// exactly as in M6-2 (no FROM_CACHE, cacheBytes 0).
+  Future<ImageView> createView({
+    ImageOrientationPolicy orientation = ImageOrientationPolicy.apply,
+    ImageCache? cache,
+    int revision = 0,
+  }) async {
+    _ensureUsable('input.createView');
+    final int orientationCode = switch (orientation) {
+      ImageOrientationPolicy.apply => qwiOrientationApply,
+      ImageOrientationPolicy.stored => qwiOrientationStored,
+      ImageOrientationPolicy.unknown => throw ArgumentError.value(
+          orientation, 'orientation', 'unknown orientation policy'),
+    };
+    if (revision < 0) {
+      throw ArgumentError.value(revision, 'revision', 'must be a non-negative 64-bit token');
+    }
+    Pointer<QwiCache>? cachePointer;
+    if (cache != null) {
+      if (cache._runtime != _runtime) {
+        throw ArgumentError.value(cache, 'cache', 'belongs to another runtime');
+      }
+      cache._ensureUsable('input.createView.cache');
+      cachePointer = cache._pointer;
+    }
+    final Pointer<QwiView> pointer =
+        _runtime._native.viewCreate(_native,
+            orientation: orientationCode, cache: cachePointer, revision: revision);
+    final ImageView view = ImageView._(_runtime, pointer);
+    _runtime._views.add(view);
+    return view;
+  }
+
+  /// M6-4: creates a read-only animation timeline over this source
+  /// (`qwi_timeline_create`).
+  ///
+  /// Only animated APNG, GIF and animated WebP sources have a timeline.
+  /// Static PNG/JPEG, multi-page TIFF and cover-only (no animation frames)
+  /// sources throw [ImageFailure.unsupported] with detail
+  /// `timeline.not_animated`.  The timeline is context-owned and keeps this
+  /// source's immutable content alive: closing the input does not invalidate
+  /// it; close it with [ImageTimeline.close] or by closing the runtime.
+  /// Creating a timeline after [QuirewiseImageRuntime.shutdown] throws
+  /// `closed` / `context.closed`.
+  Future<ImageTimeline> timeline() async {
+    _ensureUsable('input.timeline');
+    final Pointer<QwiTimeline> pointer = _runtime._native.timelineCreate(_native);
+    final ImageTimeline timeline = ImageTimeline._(_runtime, pointer);
+    _runtime._timelines.add(timeline);
+    return timeline;
+  }
+
+  /// Idempotent release.  Buffers already returned (thumbnails) are Dart-owned
+  /// copies and stay valid.
+  Future<void> close() async {
+    if (_closed) {
+      return;
+    }
+    _closed = true;
+    _runtime._inputs.remove(this);
+    final Pointer<QwiSource>? pointer = _pointer;
+    _pointer = null;
+    if (pointer != null) {
+      _runtime._native.sourceRelease(pointer);
+    }
+    _readAt?.close();
+    _readAt = null;
+  }
+
+  void _closeFromRuntime() {
+    if (_closed) {
+      return;
+    }
+    _closed = true;
+    final Pointer<QwiSource>? pointer = _pointer;
+    _pointer = null;
+    if (pointer != null) {
+      _runtime._native.sourceRelease(pointer);
+    }
+    _readAt?.close();
+    _readAt = null;
+  }
+}
+
+/// M6-4 read-only animation timeline (native opaque `QwiTimeline`).
+///
+/// Created by [ImageInput.timeline] for animated APNG/GIF/WebP only.  It is
+/// a timing plan, not a clock: the library never runs a timer or a thread.
+/// Pass elapsed playback time in milliseconds to [positionAt]; the host owns
+/// the clock.  Timeline frame indexes count only real animation frames (a
+/// separate APNG cover is excluded).
+///
+/// Rendering a timeline frame goes through the normal view API: request
+/// `ImageViewRequest.frame = ImageTimelineFrame.viewFrameIndex`.  With a
+/// separate cover (APNG with a default image) that is animation index + 1
+/// (index 0 is the cover); otherwise it equals the animation index.
+///
+/// Error mapping: a static/TIFF source fails `timeline.not_animated`
+/// ([ImageFailure.unsupported]); a finite timeline time at or past its last
+/// allowed iteration fails `timeline.time` ([ImageFailure.outOfRange]); an
+/// out-of-range animation index fails `frame.index`.  [info],
+/// [frame] and [seekIndex] still work after [QuirewiseImageRuntime.shutdown].
+final class ImageTimeline {
+  ImageTimeline._(this._runtime, Pointer<QwiTimeline> pointer) : _pointer = pointer;
+
+  final QuirewiseImageRuntime _runtime;
+  Pointer<QwiTimeline>? _pointer;
+  bool _closed = false;
+
+  /// True once this timeline was closed (or its runtime was closed).
+  bool get isClosed => _closed || _runtime.isClosed;
+
+  void _ensureUsable(String operation) {
+    if (_closed || _pointer == null) {
+      throw ImageSdkError.closed(operation, 'the image timeline');
+    }
+    if (_runtime._closed) {
+      throw ImageSdkError.closed(operation, 'the image runtime');
+    }
+  }
+
+  Pointer<QwiTimeline> get _native {
+    final Pointer<QwiTimeline>? pointer = _pointer;
+    if (pointer == null) {
+      throw ImageSdkError.closed('timeline', 'the image timeline');
+    }
+    return pointer;
+  }
+
+  /// Timing plan facts: animation frame count (cover excluded), loops/hasLoop
+  /// and the total duration of one iteration.
+  Future<ImageTimelineInfo> info() async {
+    _ensureUsable('timeline.info');
+    return _runtime._native.timelineInfo(_native);
+  }
+
+  /// Delay and start offset (within one iteration) of animation frame
+  /// [animationIndex], plus the view frame index to render it with.
+  /// An index outside `0 .. frameCount-1` throws [ImageFailure.outOfRange] /
+  /// `frame.index`.
+  Future<ImageTimelineFrame> frame(int animationIndex) async {
+    _ensureUsable('timeline.frame');
+    if (animationIndex < 0 || animationIndex > 0xffffffff) {
+      throw ImageSdkError(
+        code: ImageFailure.outOfRange,
+        operation: 'timeline.frame',
+        message: 'frame index $animationIndex is outside the addressable range 0 .. frameCount-1',
+        detail: 'frame.index',
+        status: qwiEOutOfRange,
+        statusName: 'out_of_range',
+      );
+    }
+    return _runtime._native.timelineFrame(_native, animationIndex);
+  }
+
+  /// All animation frames in order (convenience for walking a timeline).
+  Future<List<ImageTimelineFrame>> frames() async {
+    final ImageTimelineInfo facts = await info();
+    return <ImageTimelineFrame>[
+      for (int i = 0; i < facts.frameCount; i++) await frame(i),
+    ];
+  }
+
+  /// Maps an absolute playback time in milliseconds (since playback start) to
+  /// an animation frame index, loop iteration and local time within the
+  /// frame.  Infinite timelines wrap for any time; a finite timeline throws
+  /// [ImageFailure.outOfRange] / `timeline.time` at or past the end of its
+  /// last allowed iteration.  Boundaries start the next frame / iteration.
+  /// A negative time is rejected by Dart with the same `timeline.time` detail.
+  Future<ImageTimelinePosition> positionAt(int timeMs) async {
+    _ensureUsable('timeline.positionAt');
+    if (timeMs < 0) {
+      throw ImageSdkError(
+        code: ImageFailure.outOfRange,
+        operation: 'timeline.positionAt',
+        message: 'playback time $timeMs is negative; time is milliseconds since playback start',
+        detail: 'timeline.time',
+        status: qwiEOutOfRange,
+        statusName: 'out_of_range',
+      );
+    }
+    return _runtime._native.timelineAt(_native, timeMs);
+  }
+
+  /// Position at the start of animation frame [animationIndex] in iteration 0
+  /// (`qwi_timeline_seek_index`).  An out-of-range index throws
+  /// [ImageFailure.outOfRange] / `frame.index`.
+  Future<ImageTimelinePosition> seekIndex(int animationIndex) async {
+    _ensureUsable('timeline.seekIndex');
+    if (animationIndex < 0 || animationIndex > 0xffffffff) {
+      throw ImageSdkError(
+        code: ImageFailure.outOfRange,
+        operation: 'timeline.seekIndex',
+        message: 'frame index $animationIndex is outside the addressable range 0 .. frameCount-1',
+        detail: 'frame.index',
+        status: qwiEOutOfRange,
+        statusName: 'out_of_range',
+      );
+    }
+    return _runtime._native.timelineSeekIndex(_native, animationIndex);
+  }
+
+  /// Idempotent release.  Timing facts already returned are Dart values and
+  /// stay valid.
+  Future<void> close() async {
+    if (_closed) {
+      return;
+    }
+    _closed = true;
+    _runtime._timelines.remove(this);
+    final Pointer<QwiTimeline>? pointer = _pointer;
+    _pointer = null;
+    if (pointer != null) {
+      _runtime._native.timelineRelease(pointer);
+    }
+  }
+
+  void _closeFromRuntime() {
+    if (_closed) {
+      return;
+    }
+    _closed = true;
+    final Pointer<QwiTimeline>? pointer = _pointer;
+    _pointer = null;
+    if (pointer != null) {
+      _runtime._native.timelineRelease(pointer);
+    }
+  }
+}
+
+/// A small deterministic, host-driven playback helper over an [ImageTimeline].
+///
+/// It holds an elapsed-milliseconds clock that only changes when the host
+/// calls [advance] or [reset]; it creates no timer and no thread.  Use
+/// [position] to ask where the current clock lands.  A finite timeline throws
+/// at/past its end exactly like [ImageTimeline.positionAt].
+final class ImagePlayback {
+  ImagePlayback(this.timeline);
+
+  final ImageTimeline timeline;
+  int _clockMs = 0;
+
+  /// Current elapsed playback time in milliseconds.
+  int get elapsedMs => _clockMs;
+
+  /// Position at the current clock (does not advance it).
+  Future<ImageTimelinePosition> position() => timeline.positionAt(_clockMs);
+
+  /// Adds [deltaMs] milliseconds to the host clock and returns the position.
+  Future<ImageTimelinePosition> advance(int deltaMs) {
+    if (deltaMs < 0) {
+      throw ArgumentError.value(deltaMs, 'deltaMs', 'must be non-negative');
+    }
+    _clockMs += deltaMs;
+    return timeline.positionAt(_clockMs);
+  }
+
+  /// Sets the host clock back to 0 without touching the native timeline.
+  void reset() {
+    _clockMs = 0;
+  }
+}
+
+/// M6-2 read-only view over an [ImageInput] (native opaque `QwiView`).
+///
+/// Created by [ImageInput.createView].  A view is context-owned: it keeps the
+/// source's immutable content alive, so closing the input (or the context)
+/// after creation does not invalidate a view that is still usable; releasing
+/// the context closes every view it still tracks.  [close] is idempotent.
+/// Every method after close throws an [ImageSdkException] with code
+/// [ImageFailure.closed].
+///
+/// The view calls are synchronous on the calling isolate behind these
+/// Future-returning wrappers (the asynchronous executor arrives with M6-3).
+/// Render outputs are Dart-owned RGBA8 copies.  There is no native region
+/// decoder and no cache in this revision: every successful result reports
+/// POST_CROP, never NATIVE_REGION or FROM_CACHE.
+final class ImageView {
+  ImageView._(this._runtime, Pointer<QwiView> pointer) : _pointer = pointer;
+
+  final QuirewiseImageRuntime _runtime;
+  Pointer<QwiView>? _pointer;
+  bool _closed = false;
+
+  /// True once this view was closed (or its runtime was closed).
+  bool get isClosed => _closed || _runtime.isClosed;
+
+  void _ensureUsable(String operation) {
+    if (_closed || _pointer == null) {
+      throw ImageSdkError.closed(operation, 'the image view');
+    }
+    if (_runtime._closed) {
+      throw ImageSdkError.closed(operation, 'the image runtime');
+    }
+  }
+
+  /// Rejects Dart values that cannot be represented by the native unsigned
+  /// 32-bit fields with the same stable detail the native view uses.  Zero or
+  /// inconsistent-but-representable values are left to the native validation
+  /// (for example an all-zero tile means "whole viewport").
+  void _validate(ImageViewRequest r, String operation) {
+    checkImageViewRequest(r, operation);
+  }
+
+  /// Reports what a render of [request] would need (geometry, path flags and
+  /// the decoded/working/output/cache bytes) without allocating pixels or
+  /// decoding.  It performs the same request validation and the same budget
+  /// pre-check as [render]; a refused request returns cost type
+  /// [ImageFailure.tooLarge] / `budget.<category>` or the matching range error
+  /// and allocates nothing.  It does not bump the render generation.
+  Future<ImageViewCost> estimate(ImageViewRequest request) async {
+    _ensureUsable('view.estimate');
+    _validate(request, 'view.estimate');
+    return _runtime._native.viewEstimate(_pointer!, request);
+  }
+
+  /// Renders [request] (whole viewport or one tile) into a Dart-owned RGBA8
+  /// copy.  A successful result carries the resolved tile dimensions, the
+  /// `QWI_VIEW_FLAG_*` flags, the per-view [ImageViewResult.generation] and
+  /// the byte counters.  A failed call (range error, budget refusal, closed
+  /// view) publishes nothing and leaves the view usable for a smaller or
+  /// corrected request, except that a closed view stays closed.
+  Future<ImageViewResult> render(ImageViewRequest request) async {
+    _ensureUsable('view.render');
+    _validate(request, 'view.render');
+    return _runtime._native.viewRender(_pointer!, request);
+  }
+
+  /// Idempotent release of the view handle.  The context also releases any
+  /// view still tracked when it closes.
+  Future<void> close() async {
+    if (_closed) {
+      return;
+    }
+    _closed = true;
+    _runtime._views.remove(this);
+    final Pointer<QwiView>? pointer = _pointer;
+    _pointer = null;
+    if (pointer != null) {
+      _runtime._native.viewRelease(pointer);
+    }
+  }
+
+  void _closeFromRuntime() {
+    if (_closed) {
+      return;
+    }
+    _closed = true;
+    final Pointer<QwiView>? pointer = _pointer;
+    _pointer = null;
+    if (pointer != null) {
+      _runtime._native.viewRelease(pointer);
+    }
+  }
+}
+
+/// M6-3 context-owned bounded LRU output cache (`QwiCache`).
+///
+/// Create it with [QuirewiseImageRuntime.createCache] and attach it to a view
+/// through `ImageInput.createView(cache: cache, revision: rev)`.  A cache
+/// holds rendered RGBA8 view outputs for the exact request key (source
+/// content tag + total size + revision + frame + orientation + colour policy +
+/// scale + viewport + tile + Q32.32 origin).  A hit returns the cached bytes
+/// with FROM_CACHE set, decodedBytes/workingBytes 0 and cacheBytes = entry
+/// bytes.  A source without a known content tag (positional reader) is never
+/// cached.  `close()` is idempotent; a closed cache acts as detached.
+final class ImageCache {
+  ImageCache._(this._runtime, Pointer<QwiCache> pointer) : _pointer = pointer;
+
+  final QuirewiseImageRuntime _runtime;
+  Pointer<QwiCache>? _pointer;
+  bool _closed = false;
+
+  /// True once this cache was closed (or its runtime was closed).
+  bool get isClosed => _closed || _runtime.isClosed;
+
+  void _ensureUsable(String operation) {
+    if (_closed || _pointer == null) {
+      throw ImageSdkError.closed(operation, 'the image cache');
+    }
+    if (_runtime._closed) {
+      throw ImageSdkError.closed(operation, 'the image runtime');
+    }
+  }
+
+  Pointer<QwiCache> get _native {
+    final Pointer<QwiCache>? pointer = _pointer;
+    if (_closed || pointer == null) {
+      throw ImageSdkError.closed('cache', 'the image cache');
+    }
+    return pointer;
+  }
+
+  /// Counters and limits of this cache (`qwi_cache_stats`).
+  ImageCacheStats stats() {
+    _ensureUsable('cache.stats');
+    return _runtime._native.cacheStats(_native);
+  }
+
+  /// Drops all entries now; cumulative counters and peak_bytes are kept.
+  void clear() {
+    _ensureUsable('cache.clear');
+    _runtime._native.cacheClear(_native);
+  }
+
+  /// Changes the byte cap; 0 disables the cache and evicts all entries.
+  void setBudget(int maxBytes) {
+    _ensureUsable('cache.setBudget');
+    if (maxBytes < 0) {
+      throw ArgumentError.value(maxBytes, 'maxBytes', 'must be non-negative');
+    }
+    _runtime._native.cacheSetBudget(_native, maxBytes);
+  }
+
+  /// Drops every entry whose source content tag is [contentTag]
+  /// ([ImageSourceInfo.contentTag]).
+  void invalidateSource(int contentTag) {
+    _ensureUsable('cache.invalidateSource');
+    _runtime._native.cacheInvalidateSource(_native, contentTag);
+  }
+
+  /// Drops every entry whose caller revision/token equals [revision]
+  /// (`qwi_cache_invalidate_generation`; the argument is the
+  /// `QwiViewOptions.revision` value, not the view render generation).
+  void invalidateRevision(int revision) {
+    _ensureUsable('cache.invalidateRevision');
+    _runtime._native.cacheInvalidateGeneration(_native, revision);
+  }
+
+  /// Idempotent release.  Views still pointing at a released cache treat it
+  /// as detached (no cache, no FROM_CACHE).
+  Future<void> close() async {
+    if (_closed) {
+      return;
+    }
+    _closed = true;
+    _runtime._caches.remove(this);
+    final Pointer<QwiCache>? pointer = _pointer;
+    _pointer = null;
+    if (pointer != null && !_runtime.isClosed) {
+      _runtime._native.cacheRelease(pointer);
+    }
+  }
+
+  void _closeFromRuntime() {
+    if (_closed) {
+      return;
+    }
+    _closed = true;
+    final Pointer<QwiCache>? pointer = _pointer;
+    _pointer = null;
+    if (pointer != null) {
+      _runtime._native.cacheRelease(pointer);
+    }
+  }
+}
+
+/// M6-3 native worker-pool executor (`QwiExecutor`).
+///
+/// Created by [QuirewiseImageRuntime.createExecutor]; `submit` enqueues a
+/// view request on the native worker threads and returns immediately with an
+/// [ImageJob].  Current submissions bump the view's render generation
+/// (newest wins; an older job's result is [ImageFailure.stale] and never
+/// returns pixels); prefetch submissions need prefetch enabled on the
+/// executor, do not supersede current work and are cancelled eagerly by a
+/// later current submit on the same view.  `close()` cancels pending and
+/// running jobs and returns when the native workers have stopped.
+final class ImageExecutor {
+  ImageExecutor._(this._runtime, Pointer<QwiExecutor> pointer) : _pointer = pointer;
+
+  final QuirewiseImageRuntime _runtime;
+  Pointer<QwiExecutor>? _pointer;
+  bool _closed = false;
+
+  /// True once this executor was closed (or its runtime was closed).
+  bool get isClosed => _closed || _runtime.isClosed;
+
+  void _ensureUsable(String operation) {
+    if (_closed || _pointer == null) {
+      throw ImageSdkError.closed(operation, 'the image executor');
+    }
+    if (_runtime._closed) {
+      throw ImageSdkError.closed(operation, 'the image runtime');
+    }
+  }
+
+  Pointer<QwiExecutor> get _native {
+    final Pointer<QwiExecutor>? pointer = _pointer;
+    if (_closed || pointer == null) {
+      throw ImageSdkError.closed('executor', 'the image executor');
+    }
+    return pointer;
+  }
+
+  /// Enqueues [request] on [view].  The request is validated exactly like
+  /// [ImageView.estimate] (same range/budget errors; no job is created on
+  /// failure).  A current submit bumps the view generation and eagerly
+  /// cancels queued prefetch jobs of that view; a `prefetch: true` submit
+  /// requires the executor's prefetch enabled (else
+  /// [ImageFailure.unsupported] / `view.prefetch_disabled`), keeps the
+  /// current generation and has lower priority than current work.
+  ImageJob submit(ImageView view, ImageViewRequest request, {bool prefetch = false}) {
+    _ensureUsable('executor.submit');
+    if (view._runtime != _runtime) {
+      throw ArgumentError.value(view, 'view', 'belongs to another runtime');
+    }
+    view._ensureUsable('executor.submit');
+    checkImageViewRequest(request, 'executor.submit');
+    final Pointer<QwiJob> job = _runtime._native.executorSubmit(
+        _native, view._pointer!, request,
+        prefetch: prefetch);
+    return ImageJob._(_runtime, job);
+  }
+
+  /// Waits until no job of this executor is queued or running, or the timeout
+  /// expires.  Returns true when drained, false on timeout.
+  bool drain({int timeoutMs = 0}) {
+    _ensureUsable('executor.drain');
+    if (timeoutMs < 0 || timeoutMs > 0xffffffff) {
+      throw ArgumentError.value(timeoutMs, 'timeoutMs', 'must fit an unsigned 32-bit timeout');
+    }
+    return _runtime._native.executorDrain(_native, timeoutMs);
+  }
+
+  /// Enables/disables prefetch for future submissions.  Disabling also
+  /// cancels all queued prefetch jobs immediately.
+  void setPrefetch(bool enabled) {
+    _ensureUsable('executor.setPrefetch');
+    _runtime._native.executorSetPrefetch(_native, enabled);
+  }
+
+  /// Cancels pending and running jobs and waits for the native workers to
+  /// stop.  Job handles already handed out stay valid until their close().
+  Future<void> close() async {
+    if (_closed) {
+      return;
+    }
+    _closed = true;
+    _runtime._executors.remove(this);
+    final Pointer<QwiExecutor>? pointer = _pointer;
+    _pointer = null;
+    if (pointer != null && !_runtime.isClosed) {
+      _runtime._native.executorRelease(pointer);
+    }
+  }
+
+  void _closeFromRuntime() {
+    if (_closed) {
+      return;
+    }
+    _closed = true;
+    final Pointer<QwiExecutor>? pointer = _pointer;
+    _pointer = null;
+    if (pointer != null) {
+      _runtime._native.executorRelease(pointer);
+    }
+  }
+}
+
+/// M6-3 handle of one submitted view job (`QwiJob`).
+///
+/// [poll] and [wait] observe the job state; [result] returns the fresh
+/// RGBA8 pixels only when the job succeeded and its view generation is still
+/// current.  Otherwise it throws: [ImageFailure.stale] / `job.stale` for a
+/// superseded success (no pixels), [ImageFailure.cancelled] / `job.cancelled`
+/// for a cancelled job, [ImageFailure.state] / `job.not_ready` while still
+/// queued/running, or the job's own failure.  [cancel] sets the native atomic
+/// cancel flag from any thread; a queued job is cancelled immediately, a
+/// running job aborts at the decoder's next poll/boundary.  [close] releases
+/// the job handle (a running worker keeps an internal reference).
+final class ImageJob {
+  ImageJob._(this._runtime, Pointer<QwiJob> pointer) : _pointer = pointer;
+
+  final QuirewiseImageRuntime _runtime;
+  Pointer<QwiJob>? _pointer;
+  bool _closed = false;
+
+  /// True once this job handle was released (or its runtime was closed).
+  bool get isClosed => _closed || _runtime.isClosed;
+
+  void _ensureUsable(String operation) {
+    if (_closed || _pointer == null) {
+      throw ImageSdkError.closed(operation, 'the image job');
+    }
+    if (_runtime._closed) {
+      throw ImageSdkError.closed(operation, 'the image runtime');
+    }
+  }
+
+  Pointer<QwiJob> get _native {
+    final Pointer<QwiJob>? pointer = _pointer;
+    if (_closed || pointer == null) {
+      throw ImageSdkError.closed('job', 'the image job');
+    }
+    return pointer;
+  }
+
+  /// Non-blocking state query.
+  ImageJobState poll() {
+    _ensureUsable('job.poll');
+    return _runtime._native.jobPoll(_native);
+  }
+
+  /// Waits until the job is terminal or the timeout expires; returns the
+  /// terminal state, or null on timeout.  Default is no deadline
+  /// (`qwiWaitInfinite`).
+  ImageJobState? wait({int timeoutMs = qwiWaitInfinite}) {
+    _ensureUsable('job.wait');
+    if (timeoutMs < 0 || timeoutMs > 0xffffffff) {
+      throw ArgumentError.value(timeoutMs, 'timeoutMs', 'must fit an unsigned 32-bit timeout');
+    }
+    return _runtime._native.jobWait(_native, timeoutMs);
+  }
+
+  /// Fetches the result.  Each successful call returns a new Dart-owned RGBA8
+  /// copy (the job keeps its own pixel copy until [close]); failures throw the
+  /// stable native failure (stale / cancelled / job.not_ready / job failure).
+  ImageViewResult result() {
+    _ensureUsable('job.result');
+    return _runtime._native.jobResult(_native);
+  }
+
+  /// Requests cancellation.  Safe to call at any time; a finished job is not
+  /// changed.  Does not wait for the worker.
+  void cancel() {
+    _ensureUsable('job.cancel');
+    _runtime._native.jobCancel(_native);
+  }
+
+  /// Releases the job handle; a running worker keeps an internal reference.
+  /// Idempotent; after release the job is closed.
+  Future<void> close() async {
+    if (_closed) {
+      return;
+    }
+    _closed = true;
+    final Pointer<QwiJob>? pointer = _pointer;
+    _pointer = null;
+    if (pointer != null && !_runtime.isClosed) {
+      _runtime._native.jobRelease(pointer);
+    }
   }
 }

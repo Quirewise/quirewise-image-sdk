@@ -19,10 +19,14 @@ import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
+import 'browse.dart';
 import 'constants.dart';
 import 'errors.dart';
+import 'jobs.dart';
 import 'limits.dart';
 import 'sha256.dart';
+import 'timeline.dart';
+import 'view.dart';
 
 // ---------------------------------------------------------------------------
 // Opaque native handles
@@ -32,6 +36,22 @@ final class QwiContext extends Opaque {}
 
 final class QwiProject extends Opaque {}
 final class QwiPreview extends Opaque {}
+
+/// M6 read-only source handle (qwi_source_*), context-owned.
+final class QwiSource extends Opaque {}
+
+/// M6-2 read-only view handle (qwi_view_*), context-owned; keeps its source
+/// content alive independently of the source handle.
+final class QwiView extends Opaque {}
+
+/// M6-3 opaque context-owned handles (qwi_executor_*, qwi_job_*, qwi_cache_*).
+final class QwiExecutor extends Opaque {}
+final class QwiJob extends Opaque {}
+final class QwiCache extends Opaque {}
+
+/// M6-4 opaque timeline handle (qwi_timeline_*); context-owned, keeps its
+/// source content alive.
+final class QwiTimeline extends Opaque {}
 
 final class QwiSnapshot extends Opaque {}
 
@@ -252,6 +272,852 @@ final class QwiEncodeDiagnostics extends Struct {
 }
 
 // ---------------------------------------------------------------------------
+// M6 browse structures (quirewise/image_sdk/qwi_browse.h, QWI_BROWSE_API_VERSION 1)
+// Every structure starts with uint32 struct_size; uint32 version and carries
+// reserved fields that must be zero.  The 64-bit sizes below are checked by
+// _requireBrowse() before qwi_browse_abi_check() is called; a mismatch is an
+// incompatible-library error, never a silent re-interpretation.
+// ---------------------------------------------------------------------------
+
+/// QwiSourceOptions (24 bytes): NULL selects the defaults (copy the bytes).
+final class QwiSourceOptions extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int version;
+
+  @Uint32()
+  external int flags;
+
+  @Uint32()
+  external int reserved0;
+
+  @Uint32()
+  external int reserved1;
+
+  @Uint32()
+  external int reserved2;
+}
+
+/// QwiSourceInfo (152 bytes): parse-only facts about a source.
+final class QwiSourceInfo extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int version;
+
+  @Uint32()
+  external int detect;
+
+  @Uint32()
+  external int sequenceKind;
+
+  @Uint32()
+  external int defaultRole;
+
+  @Uint32()
+  external int alpha;
+
+  @Uint32()
+  external int colourPolicy;
+
+  @Uint32()
+  external int storedWidth;
+
+  @Uint32()
+  external int storedHeight;
+
+  @Uint32()
+  external int displayWidth;
+
+  @Uint32()
+  external int displayHeight;
+
+  @Uint32()
+  external int orientation;
+
+  @Uint32()
+  external int bitDepth;
+
+  @Uint32()
+  external int channels;
+
+  @Uint32()
+  external int frameCount;
+
+  @Uint32()
+  external int animationFrameCount;
+
+  @Uint32()
+  external int pageCount;
+
+  @Uint32()
+  external int layerCount;
+
+  @Uint32()
+  external int hasCover;
+
+  @Uint32()
+  external int hasEmbeddedThumbnail;
+
+  @Uint32()
+  external int flags;
+
+  @Uint32()
+  external int operations;
+
+  @Uint32()
+  external int limitations;
+
+  @Uint32()
+  external int reserved0;
+
+  @Uint32()
+  external int reserved1;
+
+  @Uint64()
+  external int totalBytes;
+
+  @Uint64()
+  external int contentTag;
+
+  @Uint64()
+  external int requestedBytes;
+
+  @Uint64()
+  external int readBytes;
+
+  @Array(16)
+  external Array<Uint8> format;
+}
+
+/// QwiFrameInfo (60 bytes): per-index sequence facts, no pixel decoding.
+final class QwiFrameInfo extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int version;
+
+  @Uint32()
+  external int index;
+
+  @Uint32()
+  external int kind;
+
+  @Uint32()
+  external int x;
+
+  @Uint32()
+  external int y;
+
+  @Uint32()
+  external int width;
+
+  @Uint32()
+  external int height;
+
+  @Uint32()
+  external int displayWidth;
+
+  @Uint32()
+  external int displayHeight;
+
+  @Uint32()
+  external int delayMs;
+
+  @Uint32()
+  external int loops;
+
+  @Uint32()
+  external int hasLoop;
+
+  @Uint32()
+  external int reserved0;
+
+  @Uint32()
+  external int reserved1;
+}
+
+/// QwiThumbnailOptions (44 bytes).
+final class QwiThumbnailOptions extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int version;
+
+  @Uint32()
+  external int boxWidth;
+
+  @Uint32()
+  external int boxHeight;
+
+  @Uint32()
+  external int frame;
+
+  @Uint32()
+  external int orientation;
+
+  @Uint32()
+  external int interpolation;
+
+  @Uint32()
+  external int colourPolicy;
+
+  @Uint32()
+  external int flags;
+
+  @Uint32()
+  external int reserved0;
+
+  @Uint32()
+  external int reserved1;
+}
+
+/// QwiThumbnailInfo (64 bytes).
+final class QwiThumbnailInfo extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int version;
+
+  @Uint32()
+  external int width;
+
+  @Uint32()
+  external int height;
+
+  @Uint32()
+  external int frame;
+
+  @Uint32()
+  external int source;
+
+  @Uint32()
+  external int orientationApplied;
+
+  @Uint32()
+  external int interpolation;
+
+  @Uint32()
+  external int colourPolicy;
+
+  @Uint32()
+  external int limitations;
+
+  @Uint32()
+  external int reserved0;
+
+  @Uint32()
+  external int reserved1;
+
+  @Uint64()
+  external int decodedBytes;
+
+  @Uint64()
+  external int outputBytes;
+}
+
+/// QwiFormatCaps (48 bytes): static per-format capability record.
+final class QwiFormatCaps extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int version;
+
+  @Uint32()
+  external int flags;
+
+  @Uint32()
+  external int operations;
+
+  @Uint32()
+  external int limitations;
+
+  @Uint32()
+  external int colourPolicy;
+
+  @Uint32()
+  external int reserved0;
+
+  @Uint32()
+  external int reserved1;
+
+  @Array(16)
+  external Array<Uint8> format;
+}
+
+/// QwiBrowseAbiCheck with the nested QwiBrowseLayout flattened into 14
+/// uint32 fields (the nested struct starts at offset 16 and is 56 bytes with
+/// 4-byte alignment, so the flattened offsets are identical).  The gate
+/// compares them with the library's compiled sizeof/_Alignof values.
+final class QwiBrowseAbiCheck extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int version;
+
+  @Uint32()
+  external int baseAbiVersion;
+
+  @Uint32()
+  external int reserved;
+
+  @Uint32()
+  external int sourceOptionsSize;
+
+  @Uint32()
+  external int sourceOptionsAlign;
+
+  @Uint32()
+  external int sourceInfoSize;
+
+  @Uint32()
+  external int sourceInfoAlign;
+
+  @Uint32()
+  external int frameInfoSize;
+
+  @Uint32()
+  external int frameInfoAlign;
+
+  @Uint32()
+  external int thumbnailOptionsSize;
+
+  @Uint32()
+  external int thumbnailOptionsAlign;
+
+  @Uint32()
+  external int thumbnailInfoSize;
+
+  @Uint32()
+  external int thumbnailInfoAlign;
+
+  @Uint32()
+  external int formatCapsSize;
+
+  @Uint32()
+  external int formatCapsAlign;
+
+  @Uint32()
+  external int browseAbiCheckSize;
+
+  @Uint32()
+  external int browseAbiCheckAlign;
+}
+
+// ---------------------------------------------------------------------------
+// M6-2 view structures (qwi_browse.h).  They are NOT part of the seven-struct
+// qwi_browse_abi_check layout gate; the Dart-side size gate in _requireView()
+// and each struct's own struct_size/version header validate them.
+// ---------------------------------------------------------------------------
+
+/// QwiViewOptions (40 bytes, M6-3): orientation/colour policy plus the
+/// optional output cache and caller revision/token (cache@24, revision@32).
+final class QwiViewOptions extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int version;
+
+  @Uint32()
+  external int orientation;
+
+  @Uint32()
+  external int colourPolicy;
+
+  @Uint32()
+  external int flags;
+
+  @Uint32()
+  external int reserved0;
+
+  /// M6-3: optional output cache; NULL = no cache.  (Offsets 0..19 are the
+  /// unchanged M6-2 layout; the old reserved area is reused here.)
+  external Pointer<QwiCache> cache;
+
+  /// M6-3: caller revision/token in the cache key (0 default).
+  @Uint64()
+  external int revision;
+}
+
+/// QwiViewRequest (72 bytes): viewport, tile, rational scale, signed Q32.32
+/// origin (int64), frame index and flags.
+final class QwiViewRequest extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int version;
+
+  @Uint32()
+  external int viewportWidth;
+
+  @Uint32()
+  external int viewportHeight;
+
+  @Uint32()
+  external int tileX;
+
+  @Uint32()
+  external int tileY;
+
+  @Uint32()
+  external int tileWidth;
+
+  @Uint32()
+  external int tileHeight;
+
+  @Uint32()
+  external int scaleNum;
+
+  @Uint32()
+  external int scaleDen;
+
+  @Int64()
+  external int originXQ32;
+
+  @Int64()
+  external int originYQ32;
+
+  @Uint32()
+  external int frame;
+
+  @Uint32()
+  external int flags;
+
+  @Uint32()
+  external int reserved0;
+
+  @Uint32()
+  external int reserved1;
+}
+
+/// QwiViewResult (72 bytes): resolved dims, flags, generation and the byte
+/// counters of one render.
+final class QwiViewResult extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int version;
+
+  @Uint32()
+  external int width;
+
+  @Uint32()
+  external int height;
+
+  @Uint32()
+  external int frame;
+
+  @Uint32()
+  external int flags;
+
+  @Uint32()
+  external int reserved0;
+
+  @Uint32()
+  external int reserved1;
+
+  @Uint64()
+  external int generation;
+
+  @Uint64()
+  external int decodedBytes;
+
+  @Uint64()
+  external int workingBytes;
+
+  @Uint64()
+  external int outputBytes;
+
+  @Uint64()
+  external int cacheBytes;
+}
+
+/// QwiViewCost (88 bytes): required bytes and geometry of a request, reported
+/// by qwi_view_estimate without allocating pixels or decoding.
+final class QwiViewCost extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int version;
+
+  @Uint32()
+  external int frame;
+
+  @Uint32()
+  external int flags;
+
+  @Uint32()
+  external int decodedWidth;
+
+  @Uint32()
+  external int decodedHeight;
+
+  @Uint32()
+  external int displayWidth;
+
+  @Uint32()
+  external int displayHeight;
+
+  @Uint32()
+  external int scaledWidth;
+
+  @Uint32()
+  external int scaledHeight;
+
+  @Uint32()
+  external int outputWidth;
+
+  @Uint32()
+  external int outputHeight;
+
+  @Uint32()
+  external int reserved0;
+
+  @Uint32()
+  external int reserved1;
+
+  @Uint64()
+  external int decodedBytes;
+
+  @Uint64()
+  external int workingBytes;
+
+  @Uint64()
+  external int outputBytes;
+
+  @Uint64()
+  external int cacheBytes;
+}
+
+/// QwiBudget (64 bytes): context budget caps passed to qwi_context_set_budget.
+final class QwiBudget extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int version;
+
+  @Uint64()
+  external int maxSourceBytes;
+
+  @Uint64()
+  external int maxDecodedBytes;
+
+  @Uint64()
+  external int maxWorkingBytes;
+
+  @Uint64()
+  external int maxOutputBytes;
+
+  @Uint64()
+  external int maxCacheBytes;
+
+  @Uint64()
+  external int maxLiveJobs;
+
+  @Uint32()
+  external int reserved0;
+
+  @Uint32()
+  external int reserved1;
+}
+
+// ---------------------------------------------------------------------------
+// M6-3 async/cache/accounting structures (qwi_browse.h).  Not part of the
+// seven-structure qwi_browse_abi_check gate: Dart-size-gated in _requireAsync()
+// and header-validated per call.
+// ---------------------------------------------------------------------------
+
+/// QwiExecutorOptions (32 bytes).
+final class QwiExecutorOptions extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int version;
+
+  @Uint32()
+  external int workerCount;
+
+  @Uint32()
+  external int queueDepth;
+
+  @Uint32()
+  external int prefetchEnabled;
+
+  @Uint32()
+  external int maxLiveJobs;
+
+  @Uint32()
+  external int reserved0;
+
+  @Uint32()
+  external int reserved1;
+}
+
+/// QwiCacheOptions (40 bytes).
+final class QwiCacheOptions extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int version;
+
+  @Uint64()
+  external int maxBytes;
+
+  @Uint32()
+  external int maxEntries;
+
+  @Uint32()
+  external int maxEntryBytes;
+
+  @Uint64()
+  external int reserved0;
+
+  @Uint64()
+  external int reserved1;
+}
+
+/// QwiCacheStats (120 bytes).
+final class QwiCacheStats extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int version;
+
+  @Uint64()
+  external int hits;
+
+  @Uint64()
+  external int misses;
+
+  @Uint64()
+  external int evictions;
+
+  @Uint64()
+  external int entries;
+
+  @Uint64()
+  external int bytes;
+
+  @Uint64()
+  external int peakBytes;
+
+  @Uint64()
+  external int stores;
+
+  @Uint64()
+  external int rejectedTooLarge;
+
+  @Uint64()
+  external int invalidations;
+
+  @Uint64()
+  external int maxBytes;
+
+  @Uint64()
+  external int maxEntries;
+
+  @Uint64()
+  external int maxEntryBytes;
+
+  @Uint64()
+  external int reserved0;
+
+  @Uint64()
+  external int reserved1;
+}
+
+/// QwiAccounting (192 bytes): per-context live/peak byte categories, counters
+/// and the always-set SCRATCH_UNKNOWN flag.
+final class QwiAccounting extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int version;
+
+  @Uint32()
+  external int flags;
+
+  @Uint32()
+  external int reserved0;
+
+  @Uint64()
+  external int sourceLive;
+
+  @Uint64()
+  external int sourcePeak;
+
+  @Uint64()
+  external int decodedLive;
+
+  @Uint64()
+  external int decodedPeak;
+
+  @Uint64()
+  external int workingLive;
+
+  @Uint64()
+  external int workingPeak;
+
+  @Uint64()
+  external int cacheLive;
+
+  @Uint64()
+  external int cachePeak;
+
+  @Uint64()
+  external int outputLive;
+
+  @Uint64()
+  external int outputPeak;
+
+  @Uint64()
+  external int jobMetadataLive;
+
+  @Uint64()
+  external int jobMetadataPeak;
+
+  @Uint64()
+  external int cacheHits;
+
+  @Uint64()
+  external int cacheMisses;
+
+  @Uint64()
+  external int cacheEvictions;
+
+  @Uint64()
+  external int decodeCalls;
+
+  @Uint64()
+  external int copyCalls;
+
+  @Uint64()
+  external int scratchPeakBytes;
+
+  @Uint64()
+  external int reserved1;
+
+  @Uint64()
+  external int reserved2;
+
+  @Uint64()
+  external int reserved3;
+
+  @Uint64()
+  external int reserved4;
+}
+
+/// M6-4 `QwiTimelineInfo` (48 bytes): timing plan facts.
+final class QwiTimelineInfo extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int version;
+
+  @Uint32()
+  external int frameCount;
+
+  @Uint32()
+  external int hasLoop;
+
+  @Uint32()
+  external int loops;
+
+  @Uint32()
+  external int reserved0;
+
+  @Uint64()
+  external int totalDurationMs;
+
+  @Uint64()
+  external int reserved1;
+
+  @Uint64()
+  external int reserved2;
+}
+
+/// M6-4 `QwiTimelineFrame` (48 bytes): one animation frame's timing.
+final class QwiTimelineFrame extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int version;
+
+  @Uint32()
+  external int frameIndex;
+
+  @Uint32()
+  external int delayMs;
+
+  @Uint32()
+  external int viewFrameIndex;
+
+  @Uint32()
+  external int reserved0;
+
+  @Uint64()
+  external int startMs;
+
+  @Uint64()
+  external int reserved1;
+
+  @Uint64()
+  external int reserved2;
+}
+
+/// M6-4 `QwiTimelinePosition` (64 bytes): where an absolute time lands.
+final class QwiTimelinePosition extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int version;
+
+  @Uint32()
+  external int frameIndex;
+
+  @Uint32()
+  external int frameDelayMs;
+
+  @Uint64()
+  external int iteration;
+
+  @Uint64()
+  external int localMs;
+
+  @Uint64()
+  external int frameStartMs;
+
+  @Uint64()
+  external int iterationStartMs;
+
+  @Uint64()
+  external int frameLocalMs;
+
+  @Uint64()
+  external int reserved0;
+}
+
+// ---------------------------------------------------------------------------
 // Native/Dart function signature pairs
 // ---------------------------------------------------------------------------
 
@@ -328,6 +1194,146 @@ typedef _SnapshotDiagnosticsD = int Function(
 typedef _EncodeDiagnosticsC = Int32 Function(Int32, Pointer<QwiEncodeDiagnostics>);
 typedef _EncodeDiagnosticsD = int Function(int, Pointer<QwiEncodeDiagnostics>);
 
+// M6 browse API (qwi_browse.h): appended symbols, resolved lazily so that
+// libraries predating them still load and keep their pre-M6 behaviour.
+typedef _BrowseAbiCheckC = Int32 Function(Pointer<QwiBrowseAbiCheck>);
+typedef _BrowseAbiCheckD = int Function(Pointer<QwiBrowseAbiCheck>);
+typedef _ProbeBytesC = Int32 Function(Pointer<Uint8>, UintPtr, Pointer<QwiSourceInfo>);
+typedef _ProbeBytesD = int Function(Pointer<Uint8>, int, Pointer<QwiSourceInfo>);
+typedef _SourceOpenBytesC = Int32 Function(Pointer<QwiContext>, Pointer<Uint8>,
+    UintPtr, Pointer<QwiSourceOptions>, Pointer<Pointer<QwiSource>>);
+typedef _SourceOpenBytesD = int Function(Pointer<QwiContext>, Pointer<Uint8>, int,
+    Pointer<QwiSourceOptions>, Pointer<Pointer<QwiSource>>);
+
+/// Native positional-reader callback: `size_t (*)(void*, uint64_t, uint8_t*, size_t)`.
+typedef QwiReadAtC = UintPtr Function(Pointer<Void>, Uint64, Pointer<Uint8>, UintPtr);
+typedef QwiReadAtD = int Function(Pointer<Void>, int, Pointer<Uint8>, int);
+
+typedef _SourceOpenReadAtC = Int32 Function(
+    Pointer<QwiContext>,
+    Uint64,
+    Pointer<NativeFunction<QwiReadAtC>>,
+    Pointer<Void>,
+    Pointer<QwiSourceOptions>,
+    Pointer<Pointer<QwiSource>>);
+typedef _SourceOpenReadAtD = int Function(
+    Pointer<QwiContext>,
+    int,
+    Pointer<NativeFunction<QwiReadAtC>>,
+    Pointer<Void>,
+    Pointer<QwiSourceOptions>,
+    Pointer<Pointer<QwiSource>>);
+typedef _SourceReleaseC = Void Function(Pointer<QwiSource>);
+typedef _SourceReleaseD = void Function(Pointer<QwiSource>);
+typedef _SourceInfoC = Int32 Function(Pointer<QwiSource>, Pointer<QwiSourceInfo>);
+typedef _SourceInfoD = int Function(Pointer<QwiSource>, Pointer<QwiSourceInfo>);
+typedef _SourceFrameInfoC = Int32 Function(Pointer<QwiSource>, Uint32, Pointer<QwiFrameInfo>);
+typedef _SourceFrameInfoD = int Function(Pointer<QwiSource>, int, Pointer<QwiFrameInfo>);
+typedef _SourceShareC = Int32 Function(
+    Pointer<QwiSource>, Pointer<QwiContext>, Pointer<Pointer<QwiSource>>);
+typedef _SourceShareD = int Function(
+    Pointer<QwiSource>, Pointer<QwiContext>, Pointer<Pointer<QwiSource>>);
+typedef _SourceThumbnailC = Int32 Function(Pointer<QwiSource>, Pointer<QwiThumbnailOptions>,
+    Pointer<Pointer<QwiBuffer>>, Pointer<QwiThumbnailInfo>);
+typedef _SourceThumbnailD = int Function(Pointer<QwiSource>, Pointer<QwiThumbnailOptions>,
+    Pointer<Pointer<QwiBuffer>>, Pointer<QwiThumbnailInfo>);
+typedef _FormatCapabilitiesC = Int32 Function(Pointer<Utf8>, Pointer<QwiFormatCaps>);
+typedef _FormatCapabilitiesD = int Function(Pointer<Utf8>, Pointer<QwiFormatCaps>);
+
+// M6-2 view API (qwi_browse.h): appended symbols, resolved lazily on first
+// use.  A library with the M6-1 browse surface but without these symbols
+// still serves probe/info/thumbnail; only view/budget calls fail with
+// ImageFailure.unsupported / detail capability.missing.
+typedef _ViewCreateC = Int32 Function(Pointer<QwiContext>, Pointer<QwiSource>,
+    Pointer<QwiViewOptions>, Pointer<Pointer<QwiView>>);
+typedef _ViewCreateD = int Function(Pointer<QwiContext>, Pointer<QwiSource>,
+    Pointer<QwiViewOptions>, Pointer<Pointer<QwiView>>);
+typedef _ViewReleaseC = Void Function(Pointer<QwiView>);
+typedef _ViewReleaseD = void Function(Pointer<QwiView>);
+typedef _ViewRenderC = Int32 Function(Pointer<QwiView>, Pointer<QwiViewRequest>,
+    Pointer<Pointer<QwiBuffer>>, Pointer<QwiViewResult>);
+typedef _ViewRenderD = int Function(Pointer<QwiView>, Pointer<QwiViewRequest>,
+    Pointer<Pointer<QwiBuffer>>, Pointer<QwiViewResult>);
+typedef _ViewEstimateC = Int32 Function(
+    Pointer<QwiView>, Pointer<QwiViewRequest>, Pointer<QwiViewCost>);
+typedef _ViewEstimateD = int Function(
+    Pointer<QwiView>, Pointer<QwiViewRequest>, Pointer<QwiViewCost>);
+typedef _ContextSetBudgetC = Int32 Function(Pointer<QwiContext>, Pointer<QwiBudget>);
+typedef _ContextSetBudgetD = int Function(Pointer<QwiContext>, Pointer<QwiBudget>);
+
+// M6-3 async job / cache / accounting API (qwi_browse.h): appended symbols,
+// resolved lazily after the view gate so an M6-1/M6-2 library keeps working.
+typedef _ExecutorCreateC = Int32 Function(Pointer<QwiContext>, Pointer<QwiExecutorOptions>,
+    Pointer<Pointer<QwiExecutor>>);
+typedef _ExecutorCreateD = int Function(Pointer<QwiContext>, Pointer<QwiExecutorOptions>,
+    Pointer<Pointer<QwiExecutor>>);
+typedef _ExecutorReleaseC = Void Function(Pointer<QwiExecutor>);
+typedef _ExecutorReleaseD = void Function(Pointer<QwiExecutor>);
+typedef _ExecutorSubmitC = Int32 Function(Pointer<QwiExecutor>, Pointer<QwiView>,
+    Pointer<QwiViewRequest>, Pointer<Pointer<QwiJob>>);
+typedef _ExecutorSubmitD = int Function(Pointer<QwiExecutor>, Pointer<QwiView>,
+    Pointer<QwiViewRequest>, Pointer<Pointer<QwiJob>>);
+typedef _ExecutorDrainC = Int32 Function(Pointer<QwiExecutor>, Uint32);
+typedef _ExecutorDrainD = int Function(Pointer<QwiExecutor>, int);
+typedef _ExecutorSetPrefetchC = Int32 Function(Pointer<QwiExecutor>, Int32);
+typedef _ExecutorSetPrefetchD = int Function(Pointer<QwiExecutor>, int);
+typedef _JobPollC = Int32 Function(Pointer<QwiJob>, Pointer<Uint32>);
+typedef _JobPollD = int Function(Pointer<QwiJob>, Pointer<Uint32>);
+typedef _JobWaitC = Int32 Function(Pointer<QwiJob>, Uint32, Pointer<Uint32>);
+typedef _JobWaitD = int Function(Pointer<QwiJob>, int, Pointer<Uint32>);
+typedef _JobResultC = Int32 Function(
+    Pointer<QwiJob>, Pointer<Pointer<QwiBuffer>>, Pointer<QwiViewResult>);
+typedef _JobResultD = int Function(
+    Pointer<QwiJob>, Pointer<Pointer<QwiBuffer>>, Pointer<QwiViewResult>);
+typedef _JobCancelC = Int32 Function(Pointer<QwiJob>);
+typedef _JobCancelD = int Function(Pointer<QwiJob>);
+typedef _JobReleaseC = Void Function(Pointer<QwiJob>);
+typedef _JobReleaseD = void Function(Pointer<QwiJob>);
+typedef _ContextShutdownC = Int32 Function(Pointer<QwiContext>, Uint32);
+typedef _ContextShutdownD = int Function(Pointer<QwiContext>, int);
+typedef _ContextAccountingC = Int32 Function(Pointer<QwiContext>, Pointer<QwiAccounting>);
+typedef _ContextAccountingD = int Function(Pointer<QwiContext>, Pointer<QwiAccounting>);
+typedef _CacheCreateC = Int32 Function(Pointer<QwiContext>, Pointer<QwiCacheOptions>,
+    Pointer<Pointer<QwiCache>>);
+typedef _CacheCreateD = int Function(Pointer<QwiContext>, Pointer<QwiCacheOptions>,
+    Pointer<Pointer<QwiCache>>);
+typedef _CacheReleaseC = Void Function(Pointer<QwiCache>);
+typedef _CacheReleaseD = void Function(Pointer<QwiCache>);
+typedef _CacheStatsC = Int32 Function(Pointer<QwiCache>, Pointer<QwiCacheStats>);
+typedef _CacheStatsD = int Function(Pointer<QwiCache>, Pointer<QwiCacheStats>);
+typedef _CacheClearC = Int32 Function(Pointer<QwiCache>);
+typedef _CacheClearD = int Function(Pointer<QwiCache>);
+typedef _CacheSetBudgetC = Int32 Function(Pointer<QwiCache>, Uint64);
+typedef _CacheSetBudgetD = int Function(Pointer<QwiCache>, int);
+typedef _CacheInvalidateSourceC = Int32 Function(Pointer<QwiCache>, Uint64);
+typedef _CacheInvalidateSourceD = int Function(Pointer<QwiCache>, int);
+typedef _CacheInvalidateGenerationC = Int32 Function(Pointer<QwiCache>, Uint64);
+typedef _CacheInvalidateGenerationD = int Function(Pointer<QwiCache>, int);
+
+// M6-4 animation timeline (qwi_browse.h): appended after the M6-3 async gate.
+typedef _TimelineCreateC = Int32 Function(
+    Pointer<QwiSource>, Pointer<Pointer<QwiTimeline>>);
+typedef _TimelineCreateD = int Function(
+    Pointer<QwiSource>, Pointer<Pointer<QwiTimeline>>);
+typedef _TimelineReleaseC = Void Function(Pointer<QwiTimeline>);
+typedef _TimelineReleaseD = void Function(Pointer<QwiTimeline>);
+typedef _TimelineInfoC = Int32 Function(
+    Pointer<QwiTimeline>, Pointer<QwiTimelineInfo>);
+typedef _TimelineInfoD = int Function(
+    Pointer<QwiTimeline>, Pointer<QwiTimelineInfo>);
+typedef _TimelineFrameC = Int32 Function(
+    Pointer<QwiTimeline>, Uint32, Pointer<QwiTimelineFrame>);
+typedef _TimelineFrameD = int Function(
+    Pointer<QwiTimeline>, int, Pointer<QwiTimelineFrame>);
+typedef _TimelineAtC = Int32 Function(
+    Pointer<QwiTimeline>, Uint64, Pointer<QwiTimelinePosition>);
+typedef _TimelineAtD = int Function(
+    Pointer<QwiTimeline>, int, Pointer<QwiTimelinePosition>);
+typedef _TimelineSeekIndexC = Int32 Function(
+    Pointer<QwiTimeline>, Uint32, Pointer<QwiTimelinePosition>);
+typedef _TimelineSeekIndexD = int Function(
+    Pointer<QwiTimeline>, int, Pointer<QwiTimelinePosition>);
+
 // ---------------------------------------------------------------------------
 // Small allocation helpers
 // ---------------------------------------------------------------------------
@@ -384,6 +1390,10 @@ String _statusToken(int status) {
       return 'cancelled';
     case qwiEFidelity:
       return 'fidelity';
+    case qwiEStale:
+      return 'stale';
+    case qwiETimeout:
+      return 'timeout';
     default:
       return 'unknown';
   }
@@ -501,6 +1511,68 @@ class QuirewiseNativeLibrary {
   final _ScaleD _scaleFn;
   final _SnapshotDiagnosticsD _snapshotDiagnosticsFn;
   final _EncodeDiagnosticsD _encodeDiagnosticsFn;
+
+  // M6 browse: appended symbols, resolved lazily on first use so libraries
+  // that predate the browse header still load and keep their pre-M6 behaviour.
+  bool _browseResolved = false;
+  bool _browseAvailable = false;
+  String _browseUnavailableReason = '';
+  late final _BrowseAbiCheckD _browseAbiCheckFn;
+  late final _ProbeBytesD _probeBytesFn;
+  late final _SourceOpenBytesD _sourceOpenBytesFn;
+  late final _SourceOpenReadAtD _sourceOpenReadAtFn;
+  late final _SourceReleaseD _sourceReleaseFn;
+  late final _SourceInfoD _sourceInfoFn;
+  late final _SourceFrameInfoD _sourceFrameInfoFn;
+  late final _SourceShareD _sourceShareFn;
+  late final _SourceThumbnailD _sourceThumbnailFn;
+  late final _FormatCapabilitiesD _formatCapabilitiesFn;
+
+  // M6-2 view: appended symbols, resolved lazily after the browse gate.
+  bool _viewResolved = false;
+  bool _viewAvailable = false;
+  String _viewUnavailableReason = '';
+  late final _ViewCreateD _viewCreateFn;
+  late final _ViewReleaseD _viewReleaseFn;
+  late final _ViewRenderD _viewRenderFn;
+  late final _ViewEstimateD _viewEstimateFn;
+  late final _ContextSetBudgetD _contextSetBudgetFn;
+
+  // M6-3 async/cache/accounting: appended symbols, resolved lazily after the
+  // view gate.  An M6-2 library still serves every probe/source/view call.
+  bool _asyncResolved = false;
+  bool _asyncAvailable = false;
+  String _asyncUnavailableReason = '';
+  late final _ExecutorCreateD _executorCreateFn;
+  late final _ExecutorReleaseD _executorReleaseFn;
+  late final _ExecutorSubmitD _executorSubmitFn;
+  late final _ExecutorDrainD _executorDrainFn;
+  late final _ExecutorSetPrefetchD _executorSetPrefetchFn;
+  late final _JobPollD _jobPollFn;
+  late final _JobWaitD _jobWaitFn;
+  late final _JobResultD _jobResultFn;
+  late final _JobCancelD _jobCancelFn;
+  late final _JobReleaseD _jobReleaseFn;
+  late final _ContextShutdownD _contextShutdownFn;
+  late final _ContextAccountingD _contextAccountingFn;
+  late final _CacheCreateD _cacheCreateFn;
+  late final _CacheReleaseD _cacheReleaseFn;
+  late final _CacheStatsD _cacheStatsFn;
+  late final _CacheClearD _cacheClearFn;
+  late final _CacheSetBudgetD _cacheSetBudgetFn;
+  late final _CacheInvalidateSourceD _cacheInvalidateSourceFn;
+  late final _CacheInvalidateGenerationD _cacheInvalidateGenerationFn;
+
+  // M6-4 timeline: appended symbols, resolved lazily after the async gate.
+  bool _timelineResolved = false;
+  bool _timelineAvailable = false;
+  String _timelineUnavailableReason = '';
+  late final _TimelineCreateD _timelineCreateFn;
+  late final _TimelineReleaseD _timelineReleaseFn;
+  late final _TimelineInfoD _timelineInfoFn;
+  late final _TimelineFrameD _timelineFrameFn;
+  late final _TimelineAtD _timelineAtFn;
+  late final _TimelineSeekIndexD _timelineSeekIndexFn;
 
   Pointer<QwiContext>? _context;
   bool _closed = false;
@@ -729,7 +1801,7 @@ class QuirewiseNativeLibrary {
       final String message = _pointerString(e.message);
       final String detail = _pointerString(e.detail);
       throw ImageSdkError(
-        code: failureFromNativeCategory(e.category),
+        code: failureFromNativeStatus(e.status, e.category),
         operation: operation.isEmpty ? 'qwi' : operation,
         message: message.isEmpty
             ? 'native call failed (${_statusToken(status)})'
@@ -1484,4 +2556,1418 @@ class QuirewiseNativeLibrary {
       calloc.free(out);
     }
   }
+
+  // -- M6 browse: probe / source / frame info / thumbnail ---------------------
+
+  /// Lazily resolves the appended browse symbols and validates their layout.
+  ///
+  /// A library without the browse symbols (for example the 0.2.0 baseline)
+  /// still loads and serves every pre-M6 function.  Only browse calls fail, as
+  /// `ImageFailure.unsupported` with detail `capability.missing`: symbol
+  /// absence is a capability gap, not a reason to reject the whole library.
+  void _requireBrowse() {
+    if (_browseResolved) {
+      if (_browseAvailable) {
+        return;
+      }
+      throw ImageSdkError(
+        code: ImageFailure.unsupported,
+        operation: 'browse',
+        message: 'This library does not provide the M6 browse API: '
+            '${_browseUnavailableReason.isEmpty ? 'appended symbols are missing' : _browseUnavailableReason}',
+        detail: 'capability.missing',
+        status: qwiEUnsupported,
+        statusName: 'unsupported',
+      );
+    }
+    _browseResolved = true;
+
+    // 1. Dart-side layout facts for the appended 64-bit structures.
+    final List<int> actualSizes = <int>[
+      sizeOf<QwiSourceOptions>(),
+      sizeOf<QwiSourceInfo>(),
+      sizeOf<QwiFrameInfo>(),
+      sizeOf<QwiThumbnailOptions>(),
+      sizeOf<QwiThumbnailInfo>(),
+      sizeOf<QwiFormatCaps>(),
+      sizeOf<QwiBrowseAbiCheck>(),
+    ];
+    const List<int> expectedSizes = <int>[24, 152, 60, 44, 64, 48, 72];
+    for (int i = 0; i < expectedSizes.length; i++) {
+      if (actualSizes[i] != expectedSizes[i]) {
+        _browseUnavailableReason = 'Dart FFI browse structure layout mismatch';
+        throw QuirewiseIncompatibleLibraryException(
+          path: libraryPath,
+          reportedAbi: abiVersion,
+          expectedAbi: qwiAbiVersion,
+          reason: 'Dart FFI browse structure sizes are $actualSizes; expected '
+              '$expectedSizes (64-bit ABI 1 browse structures)',
+        );
+      }
+    }
+
+    // 2. Every appended browse symbol must be exported.
+    try {
+      _browseAbiCheckFn = _library.lookupFunction<_BrowseAbiCheckC, _BrowseAbiCheckD>(
+          'qwi_browse_abi_check');
+      _probeBytesFn = _library.lookupFunction<_ProbeBytesC, _ProbeBytesD>('qwi_probe_bytes');
+      _sourceOpenBytesFn = _library.lookupFunction<_SourceOpenBytesC, _SourceOpenBytesD>(
+          'qwi_source_open_bytes');
+      _sourceOpenReadAtFn = _library.lookupFunction<_SourceOpenReadAtC, _SourceOpenReadAtD>(
+          'qwi_source_open_readat');
+      _sourceReleaseFn = _library.lookupFunction<_SourceReleaseC, _SourceReleaseD>(
+          'qwi_source_release');
+      _sourceInfoFn =
+          _library.lookupFunction<_SourceInfoC, _SourceInfoD>('qwi_source_info');
+      _sourceFrameInfoFn = _library.lookupFunction<_SourceFrameInfoC, _SourceFrameInfoD>(
+          'qwi_source_frame_info');
+      _sourceShareFn =
+          _library.lookupFunction<_SourceShareC, _SourceShareD>('qwi_source_share');
+      _sourceThumbnailFn = _library.lookupFunction<_SourceThumbnailC, _SourceThumbnailD>(
+          'qwi_source_thumbnail');
+      _formatCapabilitiesFn = _library.lookupFunction<_FormatCapabilitiesC,
+          _FormatCapabilitiesD>('qwi_format_capabilities');
+    } on ArgumentError catch (error) {
+      _browseUnavailableReason = 'missing appended symbol: $error';
+      throw ImageSdkError(
+        code: ImageFailure.unsupported,
+        operation: 'browse',
+        message: 'This library does not provide the complete M6 browse API '
+            '(missing appended symbol: $error)',
+        detail: 'capability.missing',
+        status: qwiEUnsupported,
+        statusName: 'unsupported',
+      );
+    }
+
+    // 3. Native layout gate (QWI_BROWSE_API_VERSION and every structure size).
+    final Pointer<QwiBrowseAbiCheck> check = calloc<QwiBrowseAbiCheck>();
+    try {
+      check.ref
+        ..structSize = sizeOf<QwiBrowseAbiCheck>()
+        ..version = qwiBrowseApiVersion
+        ..baseAbiVersion = qwiAbiVersion
+        ..reserved = 0
+        ..sourceOptionsSize = sizeOf<QwiSourceOptions>()
+        ..sourceOptionsAlign = 4
+        ..sourceInfoSize = sizeOf<QwiSourceInfo>()
+        ..sourceInfoAlign = 8
+        ..frameInfoSize = sizeOf<QwiFrameInfo>()
+        ..frameInfoAlign = 4
+        ..thumbnailOptionsSize = sizeOf<QwiThumbnailOptions>()
+        ..thumbnailOptionsAlign = 4
+        ..thumbnailInfoSize = sizeOf<QwiThumbnailInfo>()
+        ..thumbnailInfoAlign = 8
+        ..formatCapsSize = sizeOf<QwiFormatCaps>()
+        ..formatCapsAlign = 4
+        ..browseAbiCheckSize = sizeOf<QwiBrowseAbiCheck>()
+        ..browseAbiCheckAlign = 4;
+      final int status = _browseAbiCheckFn(check);
+      if (status != qwiOk) {
+        final String detail = _readNativeErrorText();
+        _browseUnavailableReason = 'qwi_browse_abi_check() rejected the library';
+        throw QuirewiseIncompatibleLibraryException(
+          path: libraryPath,
+          reportedAbi: abiVersion,
+          expectedAbi: qwiAbiVersion,
+          reason: 'qwi_browse_abi_check() rejected the library: $detail',
+        );
+      }
+    } finally {
+      calloc.free(check);
+    }
+    _browseAvailable = true;
+  }
+
+  /// Parse-only content classification of [encoded] (no pixel decode).
+  ImageSourceInfo probeBytes(Uint8List encoded) {
+    _requireBrowse();
+    final Pointer<QwiSourceInfo> out = calloc<QwiSourceInfo>();
+    try {
+      out.ref
+        ..structSize = sizeOf<QwiSourceInfo>()
+        ..version = qwiBrowseApiVersion;
+      final int status = _withNativeBytes(encoded,
+          (Pointer<Uint8> data, int length) => _probeBytesFn(data, length, out));
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      return _readSourceInfo(out);
+    } finally {
+      calloc.free(out);
+    }
+  }
+
+  /// Opens a copied-bytes browse source (context-owned QwiSource).
+  Pointer<QwiSource> openSourceBytes(Uint8List encoded) {
+    _requireBrowse();
+    final Pointer<QwiContext> context = _requireContext();
+    final Pointer<Pointer<QwiSource>> out = calloc<Pointer<QwiSource>>();
+    try {
+      return _withNativeBytes<Pointer<QwiSource>>(encoded, (data, length) {
+        // options == NULL selects the defaults: copy the bytes.
+        final int status = _sourceOpenBytesFn(context, data, length, nullptr, out);
+        if (status != qwiOk) {
+          _throwNativeError();
+        }
+        final Pointer<QwiSource> source = out.value;
+        if (source.address == 0) {
+          throw ImageSdkError(
+            code: ImageFailure.internal,
+            operation: 'qwi_source_open_bytes',
+            message: 'native open reported success without publishing a source',
+            detail: 'internal.state',
+            status: qwiEInternal,
+            statusName: 'internal',
+          );
+        }
+        return source;
+      });
+    } finally {
+      calloc.free(out);
+    }
+  }
+
+  /// Opens a positional-reader source.  [readAt] is a `NativeCallable` that
+  /// must stay alive until the source is released.
+  Pointer<QwiSource> openSourceReadAt(
+      int totalSize, Pointer<NativeFunction<QwiReadAtC>> readAt, Pointer<Void> user) {
+    _requireBrowse();
+    final Pointer<QwiContext> context = _requireContext();
+    final Pointer<Pointer<QwiSource>> out = calloc<Pointer<QwiSource>>();
+    try {
+      final int status = _sourceOpenReadAtFn(context, totalSize, readAt, user, nullptr, out);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final Pointer<QwiSource> source = out.value;
+      if (source.address == 0) {
+        throw ImageSdkError(
+          code: ImageFailure.internal,
+          operation: 'qwi_source_open_readat',
+          message: 'native open reported success without publishing a source',
+          detail: 'internal.state',
+          status: qwiEInternal,
+          statusName: 'internal',
+        );
+      }
+      return source;
+    } finally {
+      calloc.free(out);
+    }
+  }
+
+  void sourceRelease(Pointer<QwiSource> source) {
+    if (source.address != 0) {
+      _sourceReleaseFn(source);
+    }
+  }
+
+  /// Parse-only source facts (includes handle-local read counters).
+  ImageSourceInfo sourceInfo(Pointer<QwiSource> source) {
+    final Pointer<QwiSourceInfo> out = calloc<QwiSourceInfo>();
+    try {
+      out.ref
+        ..structSize = sizeOf<QwiSourceInfo>()
+        ..version = qwiBrowseApiVersion;
+      final int status = _sourceInfoFn(source, out);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      return _readSourceInfo(out);
+    } finally {
+      calloc.free(out);
+    }
+  }
+
+  /// Per-index sequence facts; never decodes pixels.
+  ImageFrameInfo sourceFrameInfo(Pointer<QwiSource> source, int index) {
+    final Pointer<QwiFrameInfo> out = calloc<QwiFrameInfo>();
+    try {
+      out.ref
+        ..structSize = sizeOf<QwiFrameInfo>()
+        ..version = qwiBrowseApiVersion;
+      final int status = _sourceFrameInfoFn(source, index, out);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final QwiFrameInfo f = out.ref;
+      return ImageFrameInfo(
+        index: f.index,
+        kind: _imageFrameKind(f.kind),
+        x: f.x,
+        y: f.y,
+        width: f.width,
+        height: f.height,
+        displayWidth: f.displayWidth,
+        displayHeight: f.displayHeight,
+        delayMs: f.delayMs,
+        loops: f.loops,
+        hasLoop: f.hasLoop != 0,
+      );
+    } finally {
+      calloc.free(out);
+    }
+  }
+
+  /// Shares a copied-bytes source into [target]'s context.
+  Pointer<QwiSource> sourceShare(Pointer<QwiSource> source, Pointer<QwiContext> target) {
+    final Pointer<Pointer<QwiSource>> out = calloc<Pointer<QwiSource>>();
+    try {
+      final int status = _sourceShareFn(source, target, out);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final Pointer<QwiSource> shared = out.value;
+      if (shared.address == 0) {
+        throw ImageSdkError(
+          code: ImageFailure.internal,
+          operation: 'qwi_source_share',
+          message: 'native share reported success without publishing a source',
+          detail: 'internal.state',
+          status: qwiEInternal,
+          statusName: 'internal',
+        );
+      }
+      return shared;
+    } finally {
+      calloc.free(out);
+    }
+  }
+
+  /// Shares [source] into [target]'s context (target must be open).
+  Pointer<QwiSource> sourceShareTo(
+      Pointer<QwiSource> source, QuirewiseNativeLibrary target) {
+    target._requireBrowse(); // the target resolves its own browse symbols
+    return sourceShare(source, target._requireContext());
+  }
+
+  /// Produces one thumbnail: Dart-owned RGBA8 copy plus the native facts.
+  ImageThumbnail sourceThumbnail(
+    Pointer<QwiSource> source, {
+    required int boxWidth,
+    required int boxHeight,
+    required int frame,
+    required int orientation,
+    required int interpolation,
+    required int colourPolicy,
+    required bool requireAlphaExact,
+  }) {
+    final Pointer<QwiThumbnailOptions> options = calloc<QwiThumbnailOptions>();
+    final Pointer<QwiThumbnailInfo> info = calloc<QwiThumbnailInfo>();
+    final Pointer<Pointer<QwiBuffer>> out = calloc<Pointer<QwiBuffer>>();
+    try {
+      options.ref
+        ..structSize = sizeOf<QwiThumbnailOptions>()
+        ..version = qwiBrowseApiVersion
+        ..boxWidth = boxWidth
+        ..boxHeight = boxHeight
+        ..frame = frame
+        ..orientation = orientation
+        ..interpolation = interpolation
+        ..colourPolicy = colourPolicy
+        ..flags = requireAlphaExact ? qwiThumbOptionRequireAlphaExact : 0
+        ..reserved0 = 0
+        ..reserved1 = 0;
+      info.ref
+        ..structSize = sizeOf<QwiThumbnailInfo>()
+        ..version = qwiBrowseApiVersion;
+      final int status = _sourceThumbnailFn(source, options, out, info);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final Pointer<QwiBuffer> buffer = out.value;
+      if (buffer.address == 0) {
+        throw ImageSdkError(
+          code: ImageFailure.internal,
+          operation: 'qwi_source_thumbnail',
+          message: 'native thumbnail reported success without publishing a buffer',
+          detail: 'internal.state',
+          status: qwiEInternal,
+          statusName: 'internal',
+        );
+      }
+      final ({int format, int width, int height, Uint8List bytes}) taken =
+          _takeBuffer(buffer);
+      if (taken.format != qwiBufferRgba8 ||
+          taken.bytes.length != taken.width * taken.height * 4) {
+        throw ImageSdkError(
+          code: ImageFailure.internal,
+          operation: 'qwi_source_thumbnail',
+          message: 'native thumbnail returned format ${taken.format} / '
+              '${taken.bytes.length} bytes for ${taken.width}x${taken.height}',
+          detail: 'internal.state',
+          status: qwiEInternal,
+          statusName: 'internal',
+        );
+      }
+      final QwiThumbnailInfo i = info.ref;
+      return ImageThumbnail(
+        raster: (width: taken.width, height: taken.height, rgba: taken.bytes),
+        frame: i.frame,
+        source: _imageThumbnailSource(i.source),
+        orientationApplied: i.orientationApplied != 0,
+        interpolation: _imageThumbnailInterpolation(i.interpolation),
+        colourPolicy: _imageColourPolicy(i.colourPolicy),
+        limitations: i.limitations,
+        decodedBytes: i.decodedBytes,
+        outputBytes: i.outputBytes,
+      );
+    } finally {
+      calloc.free(options);
+      calloc.free(info);
+      calloc.free(out);
+    }
+  }
+
+  /// Static per-format capability record (canonical format id, e.g. "png").
+  ImageFormatCapabilities formatCapabilities(String format) {
+    _requireBrowse();
+    final Pointer<QwiFormatCaps> out = calloc<QwiFormatCaps>();
+    final Pointer<Utf8> name = format.toNativeUtf8();
+    try {
+      out.ref
+        ..structSize = sizeOf<QwiFormatCaps>()
+        ..version = qwiBrowseApiVersion;
+      final int status = _formatCapabilitiesFn(name, out);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final QwiFormatCaps c = out.ref;
+      return ImageFormatCapabilities(
+        format: _fixedCharString(c.format, 16),
+        flags: c.flags,
+        operations: c.operations,
+        limitations: c.limitations,
+        colourPolicy: _imageColourPolicy(c.colourPolicy),
+      );
+    } finally {
+      malloc.free(name);
+      calloc.free(out);
+    }
+  }
+
+  // -- M6-2 views ----------------------------------------------------------
+
+  /// Lazily resolves the appended M6-2 view/budget symbols and checks the
+  /// Dart-side sizes of the five new structures.  A library with the M6-1
+  /// browse surface but without the view symbols still works for probe /
+  /// source / thumbnail; only view and budget calls fail with
+  /// [ImageFailure.unsupported] and detail `capability.missing`.
+  void _requireView() {
+    _requireBrowse();
+    if (_viewResolved) {
+      if (_viewAvailable) {
+        return;
+      }
+      throw ImageSdkError(
+        code: ImageFailure.unsupported,
+        operation: 'view',
+        message: 'This library does not provide the M6-2 view API: '
+            '${_viewUnavailableReason.isEmpty ? 'appended symbols are missing' : _viewUnavailableReason}',
+        detail: 'capability.missing',
+        status: qwiEUnsupported,
+        statusName: 'unsupported',
+      );
+    }
+    _viewResolved = true;
+
+    // The five view/budget structures are not part of the seven-struct
+    // qwi_browse_abi_check layout gate.  The native calls validate their
+    // struct_size/version headers; the Dart-side size gate below guards the
+    // FFI declarations (64-bit ABI 1 numbers).
+    final List<int> actualSizes = <int>[
+      sizeOf<QwiViewOptions>(),
+      sizeOf<QwiViewRequest>(),
+      sizeOf<QwiViewResult>(),
+      sizeOf<QwiViewCost>(),
+      sizeOf<QwiBudget>(),
+    ];
+    const List<int> expectedSizes = <int>[40, 72, 72, 88, 64]; // M6-3 view options size
+    for (int i = 0; i < expectedSizes.length; i++) {
+      if (actualSizes[i] != expectedSizes[i]) {
+        _viewUnavailableReason = 'Dart FFI view structure layout mismatch';
+        throw QuirewiseIncompatibleLibraryException(
+          path: libraryPath,
+          reportedAbi: abiVersion,
+          expectedAbi: qwiAbiVersion,
+          reason: 'Dart FFI view structure sizes are $actualSizes; expected '
+              '$expectedSizes (64-bit ABI 1 M6-2 view structures)',
+        );
+      }
+    }
+
+    try {
+      _viewCreateFn = _library.lookupFunction<_ViewCreateC, _ViewCreateD>('qwi_view_create');
+      _viewReleaseFn =
+          _library.lookupFunction<_ViewReleaseC, _ViewReleaseD>('qwi_view_release');
+      _viewRenderFn = _library.lookupFunction<_ViewRenderC, _ViewRenderD>('qwi_view_render');
+      _viewEstimateFn =
+          _library.lookupFunction<_ViewEstimateC, _ViewEstimateD>('qwi_view_estimate');
+      _contextSetBudgetFn = _library
+          .lookupFunction<_ContextSetBudgetC, _ContextSetBudgetD>('qwi_context_set_budget');
+    } on ArgumentError catch (error) {
+      _viewUnavailableReason = 'missing appended view symbol: $error';
+      throw ImageSdkError(
+        code: ImageFailure.unsupported,
+        operation: 'view',
+        message: 'This library does not provide the complete M6-2 view API '
+            '(missing appended symbol: $error)',
+        detail: 'capability.missing',
+        status: qwiEUnsupported,
+        statusName: 'unsupported',
+      );
+    }
+    _viewAvailable = true;
+  }
+
+  /// Creates a read-only view over [source].  The view keeps the immutable
+  /// source content alive, so releasing the source does not invalidate it.
+  Pointer<QwiView> viewCreate(Pointer<QwiSource> source,
+      {required int orientation, Pointer<QwiCache>? cache, int revision = 0}) {
+    _requireView();
+    final Pointer<QwiContext> context = _requireContext();
+    final Pointer<QwiViewOptions> options = calloc<QwiViewOptions>();
+    final Pointer<Pointer<QwiView>> out = calloc<Pointer<QwiView>>();
+    try {
+      options.ref
+        ..structSize = sizeOf<QwiViewOptions>()
+        ..version = qwiBrowseApiVersion
+        ..orientation = orientation
+        ..colourPolicy = qwiColourCodecRgba8
+        ..flags = 0
+        ..reserved0 = 0
+        ..cache = cache ?? nullptr
+        ..revision = revision;
+      final int status = _viewCreateFn(context, source, options, out);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final Pointer<QwiView> view = out.value;
+      if (view.address == 0) {
+        throw ImageSdkError(
+          code: ImageFailure.internal,
+          operation: 'qwi_view_create',
+          message: 'native view create reported success without publishing a view',
+          detail: 'internal.state',
+          status: qwiEInternal,
+          statusName: 'internal',
+        );
+      }
+      return view;
+    } finally {
+      calloc.free(options);
+      calloc.free(out);
+    }
+  }
+
+  /// Releases a view (NULL is a no-op).
+  void viewRelease(Pointer<QwiView> view) {
+    if (view.address != 0) {
+      _requireView();
+      _viewReleaseFn(view);
+    }
+  }
+
+  void _fillViewRequest(Pointer<QwiViewRequest> pointer, ImageViewRequest request,
+      {int flags = 0}) {
+    pointer.ref
+      ..structSize = sizeOf<QwiViewRequest>()
+      ..version = qwiBrowseApiVersion
+      ..viewportWidth = request.viewportWidth
+      ..viewportHeight = request.viewportHeight
+      ..tileX = request.tileX
+      ..tileY = request.tileY
+      ..tileWidth = request.tileWidth
+      ..tileHeight = request.tileHeight
+      ..scaleNum = request.scaleNumerator
+      ..scaleDen = request.scaleDenominator
+      ..originXQ32 = request.originXQ32
+      ..originYQ32 = request.originYQ32
+      ..frame = request.frame
+      ..flags = flags
+      ..reserved0 = 0
+      ..reserved1 = 0;
+  }
+
+  /// Reports what a render of [request] would need, without decoding pixels
+  /// or allocating output.  Same validation and budget pre-check as
+  /// [viewRender].
+  ImageViewCost viewEstimate(Pointer<QwiView> view, ImageViewRequest request) {
+    final Pointer<QwiViewRequest> nativeRequest = calloc<QwiViewRequest>();
+    final Pointer<QwiViewCost> out = calloc<QwiViewCost>();
+    try {
+      _fillViewRequest(nativeRequest, request);
+      out.ref
+        ..structSize = sizeOf<QwiViewCost>()
+        ..version = qwiBrowseApiVersion;
+      final int status = _viewEstimateFn(view, nativeRequest, out);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final QwiViewCost c = out.ref;
+      return ImageViewCost(
+        frame: c.frame,
+        flags: c.flags,
+        decodedWidth: c.decodedWidth,
+        decodedHeight: c.decodedHeight,
+        displayWidth: c.displayWidth,
+        displayHeight: c.displayHeight,
+        scaledWidth: c.scaledWidth,
+        scaledHeight: c.scaledHeight,
+        outputWidth: c.outputWidth,
+        outputHeight: c.outputHeight,
+        decodedBytes: c.decodedBytes,
+        workingBytes: c.workingBytes,
+        outputBytes: c.outputBytes,
+        cacheBytes: c.cacheBytes,
+      );
+    } finally {
+      calloc.free(nativeRequest);
+      calloc.free(out);
+    }
+  }
+
+  /// Renders one viewport tile to a Dart-owned RGBA8 copy.  A successful
+  /// call takes ownership of the returned QwiBuffer and releases it.
+  ImageViewResult viewRender(Pointer<QwiView> view, ImageViewRequest request) {
+    final Pointer<QwiViewRequest> nativeRequest = calloc<QwiViewRequest>();
+    final Pointer<Pointer<QwiBuffer>> out = calloc<Pointer<QwiBuffer>>();
+    final Pointer<QwiViewResult> result = calloc<QwiViewResult>();
+    try {
+      _fillViewRequest(nativeRequest, request);
+      result.ref
+        ..structSize = sizeOf<QwiViewResult>()
+        ..version = qwiBrowseApiVersion;
+      final int status = _viewRenderFn(view, nativeRequest, out, result);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final Pointer<QwiBuffer> buffer = out.value;
+      if (buffer.address == 0) {
+        throw ImageSdkError(
+          code: ImageFailure.internal,
+          operation: 'qwi_view_render',
+          message: 'native view render reported success without publishing a buffer',
+          detail: 'internal.state',
+          status: qwiEInternal,
+          statusName: 'internal',
+        );
+      }
+      final ({int format, int width, int height, Uint8List bytes}) taken =
+          _takeBuffer(buffer);
+      final QwiViewResult r = result.ref;
+      if (taken.format != qwiBufferRgba8 ||
+          taken.width != r.width ||
+          taken.height != r.height ||
+          taken.bytes.length != r.width * r.height * 4) {
+        throw ImageSdkError(
+          code: ImageFailure.internal,
+          operation: 'qwi_view_render',
+          message: 'native view render returned format ${taken.format} / '
+              '${taken.bytes.length} bytes for ${taken.width}x${taken.height}, '
+              'expected RGBA8 ${r.width}x${r.height}',
+          detail: 'internal.state',
+          status: qwiEInternal,
+          statusName: 'internal',
+        );
+      }
+      return ImageViewResult(
+        raster: (width: taken.width, height: taken.height, rgba: taken.bytes),
+        frame: r.frame,
+        flags: r.flags,
+        generation: r.generation,
+        decodedBytes: r.decodedBytes,
+        workingBytes: r.workingBytes,
+        outputBytes: r.outputBytes,
+        cacheBytes: r.cacheBytes,
+      );
+    } finally {
+      calloc.free(nativeRequest);
+      calloc.free(out);
+      calloc.free(result);
+    }
+  }
+
+  /// Sets the context budget caps (`qwi_context_set_budget`).  See
+  /// [ImageBudget]; a zero field restores the default/inherited cap.
+  void contextSetBudget(ImageBudget budget) {
+    _requireView();
+    final Pointer<QwiBudget> b = calloc<QwiBudget>();
+    try {
+      b.ref
+        ..structSize = sizeOf<QwiBudget>()
+        ..version = qwiBrowseApiVersion
+        ..maxSourceBytes = budget.maxSourceBytes
+        ..maxDecodedBytes = budget.maxDecodedBytes
+        ..maxWorkingBytes = budget.maxWorkingBytes
+        ..maxOutputBytes = budget.maxOutputBytes
+        ..maxCacheBytes = budget.maxCacheBytes
+        ..maxLiveJobs = budget.maxLiveJobs
+        ..reserved0 = 0
+        ..reserved1 = 0;
+      final int status = _contextSetBudgetFn(_requireContext(), b);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+    } finally {
+      calloc.free(b);
+    }
+  }
+
+  // -- M6-3 async / cache / accounting -------------------------------------
+
+  /// Lazily resolves the appended M6-3 async/cache/accounting symbols and
+  /// checks the Dart-side sizes of the four new value structures.  An M6-2
+  /// library (view symbols, no async symbols) keeps every probe/source/view
+  /// call working; only executor/job/cache/accounting/shutdown calls fail with
+  /// unsupported / capability.missing.
+  void _requireAsync() {
+    _requireView();
+    if (_asyncResolved) {
+      if (_asyncAvailable) {
+        return;
+      }
+      throw ImageSdkError(
+        code: ImageFailure.unsupported,
+        operation: 'async',
+        message: 'This library does not provide the M6-3 async API: '
+            '${_asyncUnavailableReason.isEmpty ? 'appended symbols are missing' : _asyncUnavailableReason}',
+        detail: 'capability.missing',
+        status: qwiEUnsupported,
+        statusName: 'unsupported',
+      );
+    }
+    _asyncResolved = true;
+
+    final List<int> actualSizes = <int>[
+      sizeOf<QwiExecutorOptions>(),
+      sizeOf<QwiCacheOptions>(),
+      sizeOf<QwiCacheStats>(),
+      sizeOf<QwiAccounting>(),
+    ];
+    const List<int> expectedSizes = <int>[32, 40, 120, 192];
+    for (int i = 0; i < expectedSizes.length; i++) {
+      if (actualSizes[i] != expectedSizes[i]) {
+        _asyncUnavailableReason = 'Dart FFI async structure layout mismatch';
+        throw QuirewiseIncompatibleLibraryException(
+          path: libraryPath,
+          reportedAbi: abiVersion,
+          expectedAbi: qwiAbiVersion,
+          reason: 'Dart FFI M6-3 structure sizes are $actualSizes; expected '
+              '$expectedSizes (64-bit ABI 1 async/cache/accounting structures)',
+        );
+      }
+    }
+
+    try {
+      _executorCreateFn = _library
+          .lookupFunction<_ExecutorCreateC, _ExecutorCreateD>('qwi_executor_create');
+      _executorReleaseFn = _library
+          .lookupFunction<_ExecutorReleaseC, _ExecutorReleaseD>('qwi_executor_release');
+      _executorSubmitFn = _library
+          .lookupFunction<_ExecutorSubmitC, _ExecutorSubmitD>('qwi_executor_submit');
+      _executorDrainFn =
+          _library.lookupFunction<_ExecutorDrainC, _ExecutorDrainD>('qwi_executor_drain');
+      _executorSetPrefetchFn = _library
+          .lookupFunction<_ExecutorSetPrefetchC, _ExecutorSetPrefetchD>(
+              'qwi_executor_set_prefetch');
+      _jobPollFn = _library.lookupFunction<_JobPollC, _JobPollD>('qwi_job_poll');
+      _jobWaitFn = _library.lookupFunction<_JobWaitC, _JobWaitD>('qwi_job_wait');
+      _jobResultFn = _library.lookupFunction<_JobResultC, _JobResultD>('qwi_job_result');
+      _jobCancelFn = _library.lookupFunction<_JobCancelC, _JobCancelD>('qwi_job_cancel');
+      _jobReleaseFn = _library.lookupFunction<_JobReleaseC, _JobReleaseD>('qwi_job_release');
+      _contextShutdownFn = _library
+          .lookupFunction<_ContextShutdownC, _ContextShutdownD>('qwi_context_shutdown');
+      _contextAccountingFn = _library
+          .lookupFunction<_ContextAccountingC, _ContextAccountingD>('qwi_context_accounting');
+      _cacheCreateFn =
+          _library.lookupFunction<_CacheCreateC, _CacheCreateD>('qwi_cache_create');
+      _cacheReleaseFn =
+          _library.lookupFunction<_CacheReleaseC, _CacheReleaseD>('qwi_cache_release');
+      _cacheStatsFn = _library.lookupFunction<_CacheStatsC, _CacheStatsD>('qwi_cache_stats');
+      _cacheClearFn = _library.lookupFunction<_CacheClearC, _CacheClearD>('qwi_cache_clear');
+      _cacheSetBudgetFn = _library
+          .lookupFunction<_CacheSetBudgetC, _CacheSetBudgetD>('qwi_cache_set_budget');
+      _cacheInvalidateSourceFn = _library
+          .lookupFunction<_CacheInvalidateSourceC, _CacheInvalidateSourceD>(
+              'qwi_cache_invalidate_source');
+      _cacheInvalidateGenerationFn = _library
+          .lookupFunction<_CacheInvalidateGenerationC, _CacheInvalidateGenerationD>(
+              'qwi_cache_invalidate_generation');
+    } on ArgumentError catch (error) {
+      _asyncUnavailableReason = 'missing appended async symbol: $error';
+      throw ImageSdkError(
+        code: ImageFailure.unsupported,
+        operation: 'async',
+        message: 'This library does not provide the complete M6-3 async API '
+            '(missing appended symbol: $error)',
+        detail: 'capability.missing',
+        status: qwiEUnsupported,
+        statusName: 'unsupported',
+      );
+    }
+    _asyncAvailable = true;
+  }
+
+  /// Lazily resolves the appended M6-4 timeline symbols and checks the
+  /// Dart-side sizes of the three new value structures.  An M6-3 library keeps
+  /// every earlier call working; only timeline calls fail with unsupported /
+  /// capability.missing.
+  void _requireTimeline() {
+    _requireAsync();
+    if (_timelineResolved) {
+      if (_timelineAvailable) {
+        return;
+      }
+      throw ImageSdkError(
+        code: ImageFailure.unsupported,
+        operation: 'timeline',
+        message: 'This library does not provide the M6-4 timeline API: '
+            '${_timelineUnavailableReason.isEmpty ? 'appended symbols are missing' : _timelineUnavailableReason}',
+        detail: 'capability.missing',
+        status: qwiEUnsupported,
+        statusName: 'unsupported',
+      );
+    }
+    _timelineResolved = true;
+
+    final List<int> actualSizes = <int>[
+      sizeOf<QwiTimelineInfo>(),
+      sizeOf<QwiTimelineFrame>(),
+      sizeOf<QwiTimelinePosition>(),
+    ];
+    const List<int> expectedSizes = <int>[48, 48, 64];
+    for (int i = 0; i < expectedSizes.length; i++) {
+      if (actualSizes[i] != expectedSizes[i]) {
+        _timelineUnavailableReason = 'Dart FFI timeline structure layout mismatch';
+        throw QuirewiseIncompatibleLibraryException(
+          path: libraryPath,
+          reportedAbi: abiVersion,
+          expectedAbi: qwiAbiVersion,
+          reason: 'Dart FFI M6-4 timeline structure sizes are $actualSizes; '
+              'expected $expectedSizes (64-bit ABI 1 timeline structures)',
+        );
+      }
+    }
+
+    try {
+      _timelineCreateFn = _library.lookupFunction<_TimelineCreateC, _TimelineCreateD>(
+          'qwi_timeline_create');
+      _timelineReleaseFn =
+          _library.lookupFunction<_TimelineReleaseC, _TimelineReleaseD>('qwi_timeline_release');
+      _timelineInfoFn =
+          _library.lookupFunction<_TimelineInfoC, _TimelineInfoD>('qwi_timeline_info');
+      _timelineFrameFn =
+          _library.lookupFunction<_TimelineFrameC, _TimelineFrameD>('qwi_timeline_frame');
+      _timelineAtFn = _library.lookupFunction<_TimelineAtC, _TimelineAtD>('qwi_timeline_at');
+      _timelineSeekIndexFn = _library
+          .lookupFunction<_TimelineSeekIndexC, _TimelineSeekIndexD>('qwi_timeline_seek_index');
+    } on ArgumentError catch (error) {
+      _timelineUnavailableReason = 'missing appended timeline symbol: $error';
+      throw ImageSdkError(
+        code: ImageFailure.unsupported,
+        operation: 'timeline',
+        message: 'This library does not provide the complete M6-4 timeline API '
+            '(missing appended symbol: $error)',
+        detail: 'capability.missing',
+        status: qwiEUnsupported,
+        statusName: 'unsupported',
+      );
+    }
+    _timelineAvailable = true;
+  }
+
+  /// M6-4: creates a timeline over an animated source (static/TIFF →
+  /// unsupported / timeline.not_animated).
+  Pointer<QwiTimeline> timelineCreate(Pointer<QwiSource> source) {
+    _requireTimeline();
+    final Pointer<Pointer<QwiTimeline>> out = calloc<Pointer<QwiTimeline>>();
+    try {
+      final int status = _timelineCreateFn(source, out);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final Pointer<QwiTimeline> timeline = out.value;
+      if (timeline.address == 0) {
+        throw ImageSdkError(
+          code: ImageFailure.internal,
+          operation: 'qwi_timeline_create',
+          message: 'native timeline create reported success without publishing a timeline',
+          detail: 'internal.state',
+          status: qwiEInternal,
+          statusName: 'internal',
+        );
+      }
+      return timeline;
+    } finally {
+      calloc.free(out);
+    }
+  }
+
+  /// M6-4: release a timeline (NULL is a no-op).
+  void timelineRelease(Pointer<QwiTimeline> timeline) {
+    if (timeline.address != 0) {
+      _timelineReleaseFn(timeline);
+    }
+  }
+
+  /// M6-4: timing plan facts (animation frames only; cover excluded).
+  ImageTimelineInfo timelineInfo(Pointer<QwiTimeline> timeline) {
+    _requireTimeline();
+    final Pointer<QwiTimelineInfo> out = calloc<QwiTimelineInfo>();
+    try {
+      out.ref
+        ..structSize = sizeOf<QwiTimelineInfo>()
+        ..version = qwiBrowseApiVersion;
+      final int status = _timelineInfoFn(timeline, out);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final QwiTimelineInfo i = out.ref;
+      return ImageTimelineInfo(
+        frameCount: i.frameCount,
+        hasLoop: i.hasLoop != 0,
+        loops: i.loops,
+        totalDurationMs: i.totalDurationMs,
+      );
+    } finally {
+      calloc.free(out);
+    }
+  }
+
+  /// M6-4: timing facts of animation frame [frameIndex].
+  ImageTimelineFrame timelineFrame(Pointer<QwiTimeline> timeline, int frameIndex) {
+    _requireTimeline();
+    final Pointer<QwiTimelineFrame> out = calloc<QwiTimelineFrame>();
+    try {
+      out.ref
+        ..structSize = sizeOf<QwiTimelineFrame>()
+        ..version = qwiBrowseApiVersion;
+      final int status = _timelineFrameFn(timeline, frameIndex, out);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final QwiTimelineFrame f = out.ref;
+      return ImageTimelineFrame(
+        frameIndex: f.frameIndex,
+        delayMs: f.delayMs,
+        viewFrameIndex: f.viewFrameIndex,
+        startMs: f.startMs,
+      );
+    } finally {
+      calloc.free(out);
+    }
+  }
+
+  /// M6-4: map an absolute playback time (ms) to a timeline position.
+  ImageTimelinePosition timelineAt(Pointer<QwiTimeline> timeline, int timeMs) {
+    _requireTimeline();
+    final Pointer<QwiTimelinePosition> out = calloc<QwiTimelinePosition>();
+    try {
+      out.ref
+        ..structSize = sizeOf<QwiTimelinePosition>()
+        ..version = qwiBrowseApiVersion;
+      final int status = _timelineAtFn(timeline, timeMs, out);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      return _readTimelinePosition(out.ref);
+    } finally {
+      calloc.free(out);
+    }
+  }
+
+  /// M6-4: position at the start of animation frame [frameIndex], iteration 0.
+  ImageTimelinePosition timelineSeekIndex(Pointer<QwiTimeline> timeline, int frameIndex) {
+    _requireTimeline();
+    final Pointer<QwiTimelinePosition> out = calloc<QwiTimelinePosition>();
+    try {
+      out.ref
+        ..structSize = sizeOf<QwiTimelinePosition>()
+        ..version = qwiBrowseApiVersion;
+      final int status = _timelineSeekIndexFn(timeline, frameIndex, out);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      return _readTimelinePosition(out.ref);
+    } finally {
+      calloc.free(out);
+    }
+  }
+
+  ImageTimelinePosition _readTimelinePosition(QwiTimelinePosition p) => ImageTimelinePosition(
+        frameIndex: p.frameIndex,
+        frameDelayMs: p.frameDelayMs,
+        iteration: p.iteration,
+        localMs: p.localMs,
+        frameStartMs: p.frameStartMs,
+        iterationStartMs: p.iterationStartMs,
+        frameLocalMs: p.frameLocalMs,
+      );
+
+  Pointer<QwiCache> cacheCreate(
+      {required int maxBytes, int maxEntries = 0, int maxEntryBytes = 0}) {
+    _requireAsync();
+    final Pointer<QwiCacheOptions> options = calloc<QwiCacheOptions>();
+    final Pointer<Pointer<QwiCache>> out = calloc<Pointer<QwiCache>>();
+    try {
+      options.ref
+        ..structSize = sizeOf<QwiCacheOptions>()
+        ..version = qwiBrowseApiVersion
+        ..maxBytes = maxBytes
+        ..maxEntries = maxEntries
+        ..maxEntryBytes = maxEntryBytes
+        ..reserved0 = 0
+        ..reserved1 = 0;
+      final int status = _cacheCreateFn(_requireContext(), options, out);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final Pointer<QwiCache> cache = out.value;
+      if (cache.address == 0) {
+        throw ImageSdkError(
+          code: ImageFailure.internal,
+          operation: 'qwi_cache_create',
+          message: 'native cache create reported success without publishing a cache',
+          detail: 'internal.state',
+          status: qwiEInternal,
+          statusName: 'internal',
+        );
+      }
+      return cache;
+    } finally {
+      calloc.free(options);
+      calloc.free(out);
+    }
+  }
+
+  void cacheRelease(Pointer<QwiCache> cache) {
+    if (cache.address != 0) {
+      _requireAsync();
+      _cacheReleaseFn(cache);
+    }
+  }
+
+  ImageCacheStats cacheStats(Pointer<QwiCache> cache) {
+    _requireAsync();
+    final Pointer<QwiCacheStats> out = calloc<QwiCacheStats>();
+    try {
+      out.ref
+        ..structSize = sizeOf<QwiCacheStats>()
+        ..version = qwiBrowseApiVersion;
+      final int status = _cacheStatsFn(cache, out);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final QwiCacheStats s = out.ref;
+      return ImageCacheStats(
+        hits: s.hits,
+        misses: s.misses,
+        evictions: s.evictions,
+        entries: s.entries,
+        bytes: s.bytes,
+        peakBytes: s.peakBytes,
+        stores: s.stores,
+        rejectedTooLarge: s.rejectedTooLarge,
+        invalidations: s.invalidations,
+        maxBytes: s.maxBytes,
+        maxEntries: s.maxEntries,
+        maxEntryBytes: s.maxEntryBytes,
+      );
+    } finally {
+      calloc.free(out);
+    }
+  }
+
+  void cacheClear(Pointer<QwiCache> cache) {
+    final int status = _cacheClearFn(cache);
+    if (status != qwiOk) {
+      _throwNativeError();
+    }
+  }
+
+  void cacheSetBudget(Pointer<QwiCache> cache, int maxBytes) {
+    final int status = _cacheSetBudgetFn(cache, maxBytes);
+    if (status != qwiOk) {
+      _throwNativeError();
+    }
+  }
+
+  void cacheInvalidateSource(Pointer<QwiCache> cache, int contentTag) {
+    final int status = _cacheInvalidateSourceFn(cache, contentTag);
+    if (status != qwiOk) {
+      _throwNativeError();
+    }
+  }
+
+  void cacheInvalidateGeneration(Pointer<QwiCache> cache, int generation) {
+    final int status = _cacheInvalidateGenerationFn(cache, generation);
+    if (status != qwiOk) {
+      _throwNativeError();
+    }
+  }
+
+  Pointer<QwiExecutor> executorCreate(
+      {required int workerCount,
+      required int queueDepth,
+      required bool prefetchEnabled,
+      required int maxLiveJobs}) {
+    _requireAsync();
+    final Pointer<QwiExecutorOptions> options = calloc<QwiExecutorOptions>();
+    final Pointer<Pointer<QwiExecutor>> out = calloc<Pointer<QwiExecutor>>();
+    try {
+      options.ref
+        ..structSize = sizeOf<QwiExecutorOptions>()
+        ..version = qwiBrowseApiVersion
+        ..workerCount = workerCount
+        ..queueDepth = queueDepth
+        ..prefetchEnabled = prefetchEnabled ? 1 : 0
+        ..maxLiveJobs = maxLiveJobs
+        ..reserved0 = 0
+        ..reserved1 = 0;
+      final int status = _executorCreateFn(_requireContext(), options, out);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final Pointer<QwiExecutor> executor = out.value;
+      if (executor.address == 0) {
+        throw ImageSdkError(
+          code: ImageFailure.internal,
+          operation: 'qwi_executor_create',
+          message: 'native executor create reported success without publishing an executor',
+          detail: 'internal.state',
+          status: qwiEInternal,
+          statusName: 'internal',
+        );
+      }
+      return executor;
+    } finally {
+      calloc.free(options);
+      calloc.free(out);
+    }
+  }
+
+  void executorRelease(Pointer<QwiExecutor> executor) {
+    if (executor.address != 0) {
+      _requireAsync();
+      _executorReleaseFn(executor);
+    }
+  }
+
+  Pointer<QwiJob> executorSubmit(Pointer<QwiExecutor> executor, Pointer<QwiView> view,
+      ImageViewRequest request, {required bool prefetch}) {
+    final Pointer<QwiViewRequest> nativeRequest = calloc<QwiViewRequest>();
+    final Pointer<Pointer<QwiJob>> out = calloc<Pointer<QwiJob>>();
+    try {
+      _fillViewRequest(nativeRequest, request,
+          flags: prefetch ? qwiViewRequestPrefetch : 0);
+      final int status = _executorSubmitFn(executor, view, nativeRequest, out);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final Pointer<QwiJob> job = out.value;
+      if (job.address == 0) {
+        throw ImageSdkError(
+          code: ImageFailure.internal,
+          operation: 'qwi_executor_submit',
+          message: 'native executor submit reported success without publishing a job',
+          detail: 'internal.state',
+          status: qwiEInternal,
+          statusName: 'internal',
+        );
+      }
+      return job;
+    } finally {
+      calloc.free(nativeRequest);
+      calloc.free(out);
+    }
+  }
+
+  /// Returns true when drained, false on timeout (QWI_E_TIMEOUT).
+  bool executorDrain(Pointer<QwiExecutor> executor, int timeoutMs) {
+    final int status = _executorDrainFn(executor, timeoutMs);
+    if (status == qwiOk) {
+      return true;
+    }
+    if (status == qwiETimeout) {
+      return false;
+    }
+    _throwNativeError();
+  }
+
+  void executorSetPrefetch(Pointer<QwiExecutor> executor, bool enabled) {
+    final int status = _executorSetPrefetchFn(executor, enabled ? 1 : 0);
+    if (status != qwiOk) {
+      _throwNativeError();
+    }
+  }
+
+  ImageJobState jobPoll(Pointer<QwiJob> job) {
+    _requireAsync();
+    final Pointer<Uint32> state = calloc<Uint32>();
+    try {
+      final int status = _jobPollFn(job, state);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      return _imageJobState(state.value);
+    } finally {
+      calloc.free(state);
+    }
+  }
+
+  /// Returns the terminal state, or null when the timeout expired.
+  ImageJobState? jobWait(Pointer<QwiJob> job, int timeoutMs) {
+    _requireAsync();
+    final Pointer<Uint32> state = calloc<Uint32>();
+    try {
+      final int status = _jobWaitFn(job, timeoutMs, state);
+      if (status == qwiOk) {
+        return _imageJobState(state.value);
+      }
+      if (status == qwiETimeout) {
+        return null;
+      }
+      _throwNativeError();
+    } finally {
+      calloc.free(state);
+    }
+  }
+
+  ImageViewResult jobResult(Pointer<QwiJob> job) {
+    _requireAsync();
+    final Pointer<Pointer<QwiBuffer>> out = calloc<Pointer<QwiBuffer>>();
+    final Pointer<QwiViewResult> result = calloc<QwiViewResult>();
+    try {
+      result.ref
+        ..structSize = sizeOf<QwiViewResult>()
+        ..version = qwiBrowseApiVersion;
+      final int status = _jobResultFn(job, out, result);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final Pointer<QwiBuffer> buffer = out.value;
+      if (buffer.address == 0) {
+        throw ImageSdkError(
+          code: ImageFailure.internal,
+          operation: 'qwi_job_result',
+          message: 'native job result reported success without publishing a buffer',
+          detail: 'internal.state',
+          status: qwiEInternal,
+          statusName: 'internal',
+        );
+      }
+      final ({int format, int width, int height, Uint8List bytes}) taken =
+          _takeBuffer(buffer);
+      final QwiViewResult r = result.ref;
+      if (taken.format != qwiBufferRgba8 ||
+          taken.width != r.width ||
+          taken.height != r.height ||
+          taken.bytes.length != r.width * r.height * 4) {
+        throw ImageSdkError(
+          code: ImageFailure.internal,
+          operation: 'qwi_job_result',
+          message: 'native job result returned format ${taken.format} / '
+              '${taken.bytes.length} bytes for ${taken.width}x${taken.height}, '
+              'expected RGBA8 ${r.width}x${r.height}',
+          detail: 'internal.state',
+          status: qwiEInternal,
+          statusName: 'internal',
+        );
+      }
+      return ImageViewResult(
+        raster: (width: taken.width, height: taken.height, rgba: taken.bytes),
+        frame: r.frame,
+        flags: r.flags,
+        generation: r.generation,
+        decodedBytes: r.decodedBytes,
+        workingBytes: r.workingBytes,
+        outputBytes: r.outputBytes,
+        cacheBytes: r.cacheBytes,
+      );
+    } finally {
+      calloc.free(out);
+      calloc.free(result);
+    }
+  }
+
+  void jobCancel(Pointer<QwiJob> job) {
+    _requireAsync();
+    final int status = _jobCancelFn(job);
+    if (status != qwiOk) {
+      _throwNativeError();
+    }
+  }
+
+  void jobRelease(Pointer<QwiJob> job) {
+    if (job.address != 0) {
+      _jobReleaseFn(job);
+    }
+  }
+
+  /// Returns true when drained, false on timeout (QWI_E_TIMEOUT).
+  bool contextShutdown(int timeoutMs) {
+    _requireAsync();
+    final int status = _contextShutdownFn(_requireContext(), timeoutMs);
+    if (status == qwiOk) {
+      return true;
+    }
+    if (status == qwiETimeout) {
+      return false;
+    }
+    _throwNativeError();
+  }
+
+  ImageAccounting contextAccounting() {
+    _requireAsync();
+    final Pointer<QwiAccounting> out = calloc<QwiAccounting>();
+    try {
+      out.ref
+        ..structSize = sizeOf<QwiAccounting>()
+        ..version = qwiBrowseApiVersion;
+      final int status = _contextAccountingFn(_requireContext(), out);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final QwiAccounting a = out.ref;
+      return ImageAccounting(
+        flags: a.flags,
+        sourceLive: a.sourceLive,
+        sourcePeak: a.sourcePeak,
+        decodedLive: a.decodedLive,
+        decodedPeak: a.decodedPeak,
+        workingLive: a.workingLive,
+        workingPeak: a.workingPeak,
+        cacheLive: a.cacheLive,
+        cachePeak: a.cachePeak,
+        outputLive: a.outputLive,
+        outputPeak: a.outputPeak,
+        jobMetadataLive: a.jobMetadataLive,
+        jobMetadataPeak: a.jobMetadataPeak,
+        cacheHits: a.cacheHits,
+        cacheMisses: a.cacheMisses,
+        cacheEvictions: a.cacheEvictions,
+        decodeCalls: a.decodeCalls,
+        copyCalls: a.copyCalls,
+        scratchPeakBytes: a.scratchPeakBytes,
+      );
+    } finally {
+      calloc.free(out);
+    }
+  }
+
+  ImageSourceInfo _readSourceInfo(Pointer<QwiSourceInfo> pointer) {
+    final QwiSourceInfo s = pointer.ref;
+    return ImageSourceInfo(
+      detect: _imageDetection(s.detect),
+      sequenceKind: _imageSequenceKind(s.sequenceKind),
+      defaultRole: _imageDefaultRole(s.defaultRole),
+      alpha: _imageAlphaKind(s.alpha),
+      colourPolicy: _imageColourPolicy(s.colourPolicy),
+      storedWidth: s.storedWidth,
+      storedHeight: s.storedHeight,
+      displayWidth: s.displayWidth,
+      displayHeight: s.displayHeight,
+      orientation: s.orientation,
+      bitDepth: s.bitDepth,
+      channels: s.channels,
+      frameCount: s.frameCount,
+      animationFrameCount: s.animationFrameCount,
+      pageCount: s.pageCount,
+      layerCount: s.layerCount,
+      hasCover: s.hasCover != 0,
+      hasEmbeddedThumbnail: s.hasEmbeddedThumbnail != 0,
+      flags: s.flags,
+      operations: s.operations,
+      limitations: s.limitations,
+      totalBytes: s.totalBytes,
+      contentTag: s.contentTag,
+      requestedBytes: s.requestedBytes,
+      readBytes: s.readBytes,
+      format: _fixedCharString(s.format, 16),
+    );
+  }
 }
+
+/// Decodes a fixed-size NUL-terminated byte array into a Dart string.
+String _fixedCharString(Array<Uint8> array, int length) {
+  final List<int> bytes = <int>[];
+  for (int i = 0; i < length; i++) {
+    final int b = array[i];
+    if (b == 0) {
+      break;
+    }
+    bytes.add(b);
+  }
+  return utf8.decode(bytes, allowMalformed: true);
+}
+
+ImageDetection _imageDetection(int value) => switch (value) {
+      qwiDetectSupported => ImageDetection.supported,
+      qwiDetectKnownUnsupported => ImageDetection.knownUnsupported,
+      qwiDetectCorrupt => ImageDetection.corrupt,
+      _ => ImageDetection.unknown,
+    };
+
+ImageSequenceKind _imageSequenceKind(int value) => switch (value) {
+      qwiSequenceSingle => ImageSequenceKind.single,
+      qwiSequenceAnimation => ImageSequenceKind.animation,
+      qwiSequencePages => ImageSequenceKind.pages,
+      qwiSequenceLayers => ImageSequenceKind.layers,
+      _ => ImageSequenceKind.unknown,
+    };
+
+ImageDefaultRole _imageDefaultRole(int value) => switch (value) {
+      qwiDefaultOnly => ImageDefaultRole.only,
+      qwiDefaultAnimationFrame0 => ImageDefaultRole.animationFrame0,
+      qwiDefaultCoverOutsideAnimation => ImageDefaultRole.coverOutsideAnimation,
+      qwiDefaultComposite => ImageDefaultRole.composite,
+      qwiDefaultPage0 => ImageDefaultRole.page0,
+      qwiDefaultLayer => ImageDefaultRole.layer,
+      _ => ImageDefaultRole.unknown,
+    };
+
+ImageFrameKind _imageFrameKind(int value) => switch (value) {
+      qwiFrameDefault => ImageFrameKind.defaultImage,
+      qwiFrameCover => ImageFrameKind.cover,
+      qwiFrameAnimation => ImageFrameKind.animation,
+      qwiFramePage => ImageFrameKind.page,
+      qwiFrameLayer => ImageFrameKind.layer,
+      qwiFrameComposite => ImageFrameKind.composite,
+      _ => ImageFrameKind.unknown,
+    };
+
+ImageAlphaKind _imageAlphaKind(int value) => switch (value) {
+      qwiAlphaNone => ImageAlphaKind.none,
+      qwiAlphaStraight => ImageAlphaKind.straight,
+      qwiAlphaAssociated => ImageAlphaKind.associated,
+      qwiAlphaLost => ImageAlphaKind.lost,
+      _ => ImageAlphaKind.unknown,
+    };
+
+ImageColourPolicy _imageColourPolicy(int value) => switch (value) {
+      qwiColourCodecRgba8 => ImageColourPolicy.codecRgba8,
+      _ => ImageColourPolicy.unknown,
+    };
+
+ImageThumbnailInterpolation _imageThumbnailInterpolation(int value) => switch (value) {
+      qwiThumbNearest => ImageThumbnailInterpolation.nearest,
+      _ => ImageThumbnailInterpolation.unknown,
+    };
+
+ImageThumbnailSource _imageThumbnailSource(int value) => switch (value) {
+      qwiThumbFullDecodeSampled => ImageThumbnailSource.fullDecodeSampled,
+      qwiThumbReducedDecode => ImageThumbnailSource.reducedDecode,
+      qwiThumbEmbedded => ImageThumbnailSource.embedded,
+      _ => ImageThumbnailSource.unknown,
+    };
+
+ImageJobState _imageJobState(int value) => switch (value) {
+      0 => ImageJobState.queued,
+      1 => ImageJobState.running,
+      2 => ImageJobState.succeeded,
+      3 => ImageJobState.failed,
+      4 => ImageJobState.cancelled,
+      _ => ImageJobState.unknown,
+    };

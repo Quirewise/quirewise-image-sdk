@@ -10,7 +10,14 @@ import/export (explicit opaque-only rule), right-angle rotation, cropping,
 rational nearest-neighbour scaling, and loss/metadata/orientation/opacity
 diagnostics.
 
-Version **0.2.0** adds indexed previews and shared frame caching on ABI 1.
+Version **0.3.0** is the **M6 read-only browse** release on ABI 1: source
+probing and frame facts, thumbnails, viewport rendering with estimate and
+budget, an asynchronous executor (jobs, cancel, generation/stale, prefetch),
+an output-tile cache, accounting, context shutdown, and a host-clocked
+animation timeline.  It keeps the earlier slices: **0.2.0** added indexed
+previews and shared frame caching, **M3** JPEG import/export and transforms,
+**M2** the editing closed loop.
+
 Licensed Apache-2.0 (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
 
 | Artifact | Where |
@@ -51,9 +58,32 @@ out-of-scope list are in [docs/CAPABILITIES.md](docs/CAPABILITIES.md).
 | `preview.indexed` | Select a frame, page or layer and reuse decoded pixels within a byte budget |
 | `preview.rows` | Supply raw RGBA8 row spans through a positional C callback |
 | `diagnostics.encode` | `qwi_encode_diagnostics`: per target lossy / requires opaque / metadata-free / orientation ignored |
+| `probe.info`, `probe.locatable` | `qwi_probe_bytes` / `qwi_probe_readat`: parse-only classification (format, frame/page/layer counts, dimensions, alpha, orientation, limitations); never decodes pixels |
+| `thumbnail` | `qwi_source_thumbnail`: choose a frame/page/cover and fit a box with NEAREST; exact-alpha requests refuse flattened inputs |
+| `orientation.apply` | `QWI_ORIENTATION_APPLY` / `STORED`; `orientation_applied` reports whether a transform actually ran |
+| `format.capabilities` | `qwi_format_capabilities`: static per-format record (flags, operations, limitations, colour policy, frame facts) |
+| `view`, `view.scale`, `view.estimate`, `view.orientation`, `budget.set` | `QwiView`: viewport tile render with the frozen nearest mapping, rational scale, tile/origin, estimate and context budget caps (POST_CROP output only; no native region decode) |
+| `executor`, `job.cancel`, `job.generation`, `prefetch` | `qwi_executor_*` / `qwi_job_*`: worker-pool jobs (poll/wait/result/drain), cancel from any thread, per-view uint64 generation with `QWI_E_STALE` (15), lowest-priority prefetch (off by default) cancelled eagerly by a current request |
+| `cache` | bounded LRU cache of rendered output tiles keyed by content tag, revision, frame, orientation, colour, scale, viewport/tile and origins; stats, clear, set_budget, invalidate_source, invalidate_generation; reader-backed sources and decoded rasters are not cached |
+| `accounting` | `qwi_context_accounting`: live/peak bytes for source, decoded, working, cache, output and job metadata plus cache/decode/copy counters; codec scratch is not observable (SCRATCH_UNKNOWN, UINT64_MAX) |
+| `context.shutdown` | `qwi_context_shutdown`: refuses all new work (`QWI_E_CLOSED`), cancels and drains queued+running jobs up to a timeout, repeatable; queries, stats and releases still work |
+| `timeline` | host-clocked animation timeline for APNG/GIF/animated WebP: per-frame delays/starts, loops (infinite / N iterations / one play), `local_ms` (iteration-local) + `frame_local_ms`, `seek_index`; static/TIFF -> `timeline.not_animated` |
+
 
 Use [read-only previews](docs/PREVIEW.md) for indexed reads. The editing
 entry points retain their original input and fidelity rules.
+
+M6 read-only browse (0.3.0) is on the same ABI major 1: **85 exports** and
+**40 capability ids**; statuses 15 `QWI_E_STALE` and 16 `QWI_E_TIMEOUT` are
+appended.  Honest limits of the shipped product: view output is POST_CROP only
+(no native region decode for the rendered tile); job cancellation is
+cooperative at decoder cancel polls; the cache holds rendered output tiles
+only (no decoded-raster cache) and reader-backed sources are never cached;
+codec scratch bytes are unaccounted (SCRATCH_UNKNOWN, UINT64_MAX); TIFF RGBA
+ExtraSamples=2 straight alpha is exact but ExtraSamples=1 associated alpha is
+still flattened and flagged; colour is unmanaged (codec samples, no ICC gamma).
+See [docs/CAPABILITIES.md](docs/CAPABILITIES.md), [docs/API.md](docs/API.md)
+sections 11-14, and [docs/VERIFICATION.md](docs/VERIFICATION.md).
 
 The editor excludes JPEG export of non-opaque canvases, JPEG precision other than
 8-bit, PNG animation / multi-frame decode, 16-bit or other non-8-bit PNG,
@@ -267,9 +297,26 @@ dart run lessons/lesson_02_edit_shared_image.dart --lib /path/to/libquirewise_im
 [examples/dart/README.md](examples/dart/README.md) documents all commands;
 [docs/LESSONS.md](docs/LESSONS.md) is the guided English lesson text.
 
+## M6 examples
+
+The Dart examples under `examples/dart/bin/` run against the built shared
+library (set `QWI_LIBRARY`; see [docs/BUILDING.md](docs/BUILDING.md) and
+[docs/DART_INTEGRATION.md](docs/DART_INTEGRATION.md)):
+
+* `qwi_inspect.dart` - probe a file: format, frame/page/layer facts, alpha,
+  limitations and format capabilities.
+* `qwi_thumbnails.dart` - bind a frame/page/cover and write a bounded NEAREST
+  thumbnail.
+* `qwi_viewport.dart` - render a viewport tile (scale/orientation/tile/origin)
+  and print estimate/budget facts.
+* `qwi_browse_workload.dart` - executor jobs, prefetch, cache stats,
+  accounting and shutdown in one workload.
+* `qwi_frames.dart` - host-clocked timeline positions over an animated
+  APNG/GIF/WebP source.
+
 ## Tests
 
-* **Native C tests** (`tests/native/`, built by CMake, run with CTest): seven
+* **Native C tests** (`tests/native/`, built by CMake, run with CTest): thirteen
   executables covering ABI identity/layout (including wrong ABI, wrong
   identity and each public size/alignment), context options and lifetime/
   closed-handle rules, PNG acceptance/rejections and straight alpha, editing
@@ -280,7 +327,14 @@ dart run lessons/lesson_02_edit_shared_image.dart --lib /path/to/libquirewise_im
   truncated/unsupported cases, limits, metadata-free output, diagnostics) and
   `qwi_transform_test` (crop/rotate/scale exactness, clipping/sharing, empty
   canvases and IR round-trip, extreme ratios, limits, atomic failures,
-  composed transforms). `qwi_context_release` frees live handles;
+  composed transforms); and the M6 suites `qwi_browse_test` (probe, source
+  facts, frames/covers/pages, thumbnails, format capabilities),
+  `qwi_view_test` (viewport tiles, scale/orientation/estimate) and
+  `qwi_view_budget_test` (budget validation/refusal/per-frame/context limits),
+  `qwi_async_test` (executor jobs, cancel, stale, prefetch, cache, accounting,
+  shutdown) and `qwi_timeline_test` (host-clocked timeline: frozen timing
+  points, cover mapping, seek/at errors and 23 reference composed-frame dumps).
+  `qwi_context_release` frees live handles;
   the suite is also run under AddressSanitizer + UndefinedBehaviorSanitizer
   with leak detection (see [docs/VERIFICATION.md](docs/VERIFICATION.md)).
 * **External consumers** (`tests/external_consumer/`): standalone C11 and
@@ -301,14 +355,14 @@ dart run lessons/lesson_02_edit_shared_image.dart --lib /path/to/libquirewise_im
 
 Tested configuration, exact commands and results (toolchain, platform, native
 library SHA-256, test counts) are recorded in
-[docs/VERIFICATION.md](docs/VERIFICATION.md). In short: Linux x86_64 (WSL2
-Ubuntu), GCC 13.3.0, CMake 3.28.3, Dart 3.11.5 `linux_x64`; static and shared
-native builds pass 7/7 CTest (static, shared and ASan/UBSan/LSan), both
-external consumers pass, and the Dart suite passes 56 tests against the
-shared library. Windows/MinGW and other compilers
-or architectures are **not verified** in this round; the code is portable C11
-with a Windows `.def` export list and CMake paths, but no Windows artifact was
-built or tested (see [docs/VERIFICATION.md](docs/VERIFICATION.md#unverified)).
+[docs/VERIFICATION.md](docs/VERIFICATION.md). In short for 0.3.0: Windows
+x86_64 (MinGW-w64 GCC 15.2.0, CMake/Ninja), the shared SDK build passes
+**13/13 CTest (13,987 checks)**, both external C and C++ consumers exit 0,
+and the Dart package passes **126/126** tests; independent verification of
+the M6-1..M6-4 slices recorded 396/396, 224/224, 79/79 and 132/132 checks with
+exact oracle comparisons (no mismatches).  Earlier Linux x86_64
+static/shared/ASan records for M2-M4 remain in git history.  Other compilers
+or architectures are **not verified**.
 
 ## Documentation index
 
@@ -323,6 +377,9 @@ built or tested (see [docs/VERIFICATION.md](docs/VERIFICATION.md#unverified)).
 * [docs/BUILDING.md](docs/BUILDING.md) — prerequisites, static/shared builds,
   install/export, external consumers, sanitizer run, Dart tests, CLI, Windows
   notes, troubleshooting.
+* [docs/DART_INTEGRATION.md](docs/DART_INTEGRATION.md) - Dart FFI loading, library path, session/browse objects and threading.
+* [docs/DART_CAPABILITIES.md](docs/DART_CAPABILITIES.md) - Dart-facing capability matrix and limits.
+* [docs/PREVIEW.md](docs/PREVIEW.md) - read-only indexed previews (C and Dart).
 * [docs/LESSONS.md](docs/LESSONS.md) — English guided lessons and expected
   output.
 * [docs/THIRD-PARTY.md](docs/THIRD-PARTY.md) — dependency boundary, versions,

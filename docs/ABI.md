@@ -4,16 +4,17 @@
 
 | Thing | Version in this round | Notes |
 |---|---|---|
-| Product `quirewise-image-sdk` | 0.2.0 | M3 slice (ABI still 1), internal; no publish |
+| Product `quirewise-image-sdk` | 0.3.0 | M6 read-only browse (ABI still 1): 85 exports, 40 capability ids; internal; no publish |
 | Native library `quirewise_image_sdk` | **ABI major 1** (`QWI_ABI_VERSION`) | independent of PDF SDK, Image, Pixel and IR ABIs |
-| Native release version | 0.2.0 (`qwi_version_string`, `QwiAbiInfo`) | release number distinct from ABI major; M2 was 0.1.0 |
-| Dart package `quirewise_image` | 0.2.0, SDK `^3.11.0` | `ffi ^2.1.0`; tested with Dart 3.11.5 |
+| Native release version | 0.3.0 (`qwi_version_string`, `QwiAbiInfo`) | release number distinct from ABI major; M2 0.1.0, M3 0.2.0 |
+| Dart package `quirewise_image` | 0.3.0, SDK `^3.11.0` | `ffi ^2.1.0`; tested with Dart 3.11.5 |
 | QWIR image dialect | `org.quirewise.image` version 1 | `Canvas`, `Rgba8Image`, `Placement`; module `image` |
 | QWIR text / QWB binary | prototype 0.1 / 0.1 | produced by linked Quirewise IR 0.1.0; not frozen |
 | `Quirewise::Image` | 0.10.0 | must be built with `QUIREWISE_IMAGE_BUILD_IR_DIALECT=ON` |
 | `Quirewise::ImageIr` | dialect v1 | optional target of the Image package; `qwir_image_register_dialect` |
 | `Quirewise::Pixel` | 1.0.0, ABI 1 | direct link dependency (see THIRD-PARTY for runtime link note) |
 | `Quirewise::Ir` | 0.1.0 prototype, ABI 1 | QWIR/QWB codecs; Apache-2.0 licensed |
+| Browse API (`qwi_browse.h`) | `QWI_BROWSE_API_VERSION` 1 | M6-1 source/probe/frame/thumbnail, M6-2 view/estimate/budget, M6-3 async/cache/accounting/shutdown, M6-4 timeline surface; `QwiBrowseAbiCheck` gate |
 
 The native ABI major is independent: a PDF SDK ABI, Image ABI or IR ABI change
 does not by itself change `QWI_ABI_VERSION`, and vice versa.
@@ -52,7 +53,7 @@ before the gate). The test suite covers a real non-SDK shared library, a fake
 reporting ABI 99, a fake reporting ABI 1 with the wrong identity, a missing
 path, a non-library text file and an empty path (argument error).
 
-## Exported symbols (45 including preview support)
+## Exported symbols (85 including preview, M6-1 browse, M6-2 view, M6-3 async/cache/accounting and M6-4 timeline support)
 
 `nm -D --defined-only libquirewise_image_sdk.so` in the tested shared build
 returns exactly these symbols, all beginning with `qwi_`; no upstream `qw_*`,
@@ -91,6 +92,70 @@ qwi_preview_stats       qwi_preview_set_budget   qwi_preview_cancel
 qwi_preview_reset_cancel qwi_preview_release
 ```
 
+M6-1 (browse slice, ABI major still 1) appends ten optional symbols (55
+total). Resolve them only after the relevant capability id (`probe.info`,
+`probe.locatable`, `thumbnail`, `orientation.apply`, `format.capabilities`)
+is advertised and `qwi_browse_abi_check()` has passed; `qwi_abi_check()` still
+comes first. All 45 earlier exports are unchanged.
+
+```
+qwi_browse_abi_check    qwi_format_capabilities  qwi_probe_bytes
+qwi_source_frame_info   qwi_source_info          qwi_source_open_bytes
+qwi_source_open_readat  qwi_source_release       qwi_source_share
+qwi_source_thumbnail
+```
+
+The browse additions declare `QWI_BROWSE_API_VERSION 1` and a new
+`quirewise/image_sdk/qwi_browse.h` (included at the end of `qwi.h`).
+M6-2 (view slice, ABI major still 1) appends five optional symbols (60 total):
+
+```
+qwi_context_set_budget  qwi_view_create  qwi_view_estimate
+qwi_view_release        qwi_view_render
+```
+
+Resolve them only when the `view` capability is advertised (plus
+`view.scale`, `view.estimate`, `view.orientation`, `budget.set` for those
+features). The M6-1 `QwiBrowseAbiCheck`/`QwiBrowseLayout` gate is unchanged;
+the M6-2 structures (`QwiViewOptions`, `QwiViewRequest`, `QwiViewResult`,
+`QwiViewCost`, `QwiBudget`) are validated by their own `struct_size`/`version`
+on each call.
+
+M6-3 (async executor/jobs, output cache, accounting, context shutdown; ABI
+major still 1) appends nineteen optional symbols (79 total):
+
+```
+qwi_context_accounting       qwi_context_shutdown       qwi_cache_clear
+qwi_cache_create             qwi_cache_invalidate_generation
+qwi_cache_invalidate_source  qwi_cache_release          qwi_cache_set_budget
+qwi_cache_stats              qwi_executor_create        qwi_executor_drain
+qwi_executor_release         qwi_executor_set_prefetch  qwi_executor_submit
+qwi_job_cancel               qwi_job_poll               qwi_job_release
+qwi_job_result               qwi_job_wait
+```
+
+Resolve them only when the matching capability is advertised (`executor`,
+`job.cancel`, `job.generation`, `prefetch`, `cache`, `accounting`,
+`context.shutdown`).  The M6-3 structures (`QwiExecutorOptions`,
+`QwiCacheOptions`, `QwiCacheStats`, `QwiAccounting`) and the 40-byte
+`QwiViewOptions` are validated by their own `struct_size`/`version` on each
+call; a 36-byte M6-2 `QwiViewOptions` is still accepted as legacy (cache NULL,
+revision 0).
+
+M6-4 (animation timeline; ABI major still 1) appends six optional symbols (85
+total):
+
+```
+qwi_timeline_create  qwi_timeline_frame  qwi_timeline_info
+qwi_timeline_release qwi_timeline_seek_index qwi_timeline_at
+```
+
+Resolve them only when the `timeline` capability (the 40th, appended) is
+advertised.  The M6-4 structures (`QwiTimelineInfo`, `QwiTimelineFrame`,
+`QwiTimelinePosition`) are validated by their own `struct_size`/`version` on
+each call; `QwiTimeline` is opaque.  The Linux map file places all 85 global
+symbols in the `global:` section.
+
 `native/cmake/quirewise_image_sdk.map` (Linux link options) and
 `native/cmake/quirewise_image_sdk.def` (Windows `LIBRARY
 quirewise_image_sdk`) are the export lists. Keeping them in sync with the
@@ -102,7 +167,7 @@ expected `qwi_*` set.
 | Build | Library file | Notes |
 |---|---|---|
 | static (`-DQUIREWISE_IMAGE_SDK_BUILD_SHARED=OFF`, default) | `lib/libquirewise_image_sdk.a` (Linux); `lib/libquirewise_image_sdk.a` (MinGW) | default build; consumers resolve Quirewise dependencies through their CMake targets |
-| shared (`-DQUIREWISE_IMAGE_SDK_BUILD_SHARED=ON`) | Linux: `lib/libquirewise_image_sdk.so` → `.so.1` → `.so.0.2.0`; Windows (not tested): `quirewise_image_sdk.dll` + import library | `SOVERSION 1`, `VERSION 0.2.0`; `DT_RPATH` includes `$ORIGIN` and dependency library directories |
+| shared (`-DQUIREWISE_IMAGE_SDK_BUILD_SHARED=ON`) | Linux: `lib/libquirewise_image_sdk.so` → `.so.1` → `.so.0.3.0`; Windows x64 (MinGW gcc 15.2, verified M6-0): `quirewise_image_sdk.dll` + import library | `SOVERSION 1`, `VERSION 0.2.0`; `DT_RPATH` includes `$ORIGIN` and dependency library directories |
 
 Install prefix layout (both variants):
 
@@ -147,11 +212,24 @@ configure the process library search path.
 `qwi_abi_check` compares the caller's `QwiContextOptions`, `QwiAbiInfo`,
 `QwiAbiCheck`, `QwiErrorInfo`, `QwiInstanceInfo`, `QwiBufferInfo` and
 `QwiCapability` sizes and alignments against the library's compiled values, and
-the caller's expected identity and ABI major. Current 64-bit sizes/alignments
+the caller's expected identity and ABI major.
+
+`qwi_browse_abi_check` (M6-1) does the same for the browse structures
+(`QwiSourceOptions`, `QwiSourceInfo`, `QwiFrameInfo`, `QwiThumbnailOptions`,
+`QwiThumbnailInfo`, `QwiFormatCaps`, `QwiBrowseAbiCheck`) plus
+`QWI_BROWSE_API_VERSION` and base ABI major; details `browse.layout`,
+`browse.version`, `browse.base_abi`, `browse.struct_size`, `browse.reserved`.
+It never replaces `qwi_abi_check`. Current 64-bit sizes/alignments
 are in [API.md §8](API.md#8-structure-layout-64-bit).
 
 For ABI 1:
 
+* M6-1 appended `QWI_E_STALE = 15` and `QWI_E_TIMEOUT = 16` (names `stale`,
+  `timeout`), new structures (`QwiSourceOptions`, `QwiSourceInfo`,
+  `QwiFrameInfo`, `QwiThumbnailOptions`, `QwiThumbnailInfo`, `QwiFormatCaps`,
+  `QwiBrowseAbiCheck`, `QwiBrowseLayout`) and a separate
+  `qwi_browse_abi_check()` gate. The seven structures checked by
+  `qwi_abi_check()` are byte-for-byte unchanged; `QWI_ABI_VERSION` stays 1.
 * Existing `QwiStatus`, `QwiErrorCategory`, `QwiIrEncoding`, `QwiOperation`,
   `QwiOutputFormat`, `QwiBufferFormat` numeric values and structure fields do
   not move. New status codes / error categories may only be appended in a

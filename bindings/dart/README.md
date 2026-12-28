@@ -1,15 +1,184 @@
 # `quirewise_image` — Dart FFI binding for the Quirewise Image SDK
 
 Dart 3 package (`ffi ^2.1.0`) exposing the native **Quirewise Image SDK ABI 1**
-as a small value API. Version **0.2.0** adds the M3 slice (JPEG import/export
-with the opaque-only rule, crop/rotate/scale transforms, and provenance/loss/
-metadata/orientation/opacity diagnostics) on the same native ABI major 1.
+as a small value API. Version **0.3.0** is the M6-complete package on native
+ABI major 1: it includes the M3 slice (JPEG import/export with the
+opaque-only rule, crop/rotate/scale transforms, and provenance/loss/
+metadata/orientation/opacity diagnostics) plus the M6 browse, view,
+async/cache and animation-timeline surfaces.
 There is no Flutter dependency and no code generation. Tested with Dart 3.11.5
-on Linux x86_64 against the real shared native library (56 tests).
+on Windows x86_64 against the real shared native library (126 real-library
+tests through M6-4); the M6 surface is not verified on Linux x86_64 yet.
 
 The binding owns native handle bookkeeping, ABI/layout validation, error
 translation and buffer copying; callers work with Dart `String`, records,
 `Uint8List` and enums only. No native pointer is exposed.
+
+## M6-1 browse additions (appended to ABI major 1)
+
+The read-only browse surface (native `qwi_browse.h`) is exposed on the same
+runtime; the pre-M6 API above is unchanged and source-compatible.
+
+* `QuirewiseImageRuntime.probe(Uint8List) → Future<ImageSourceInfo>` — content
+  classification (`unknown` / `supported` / `knownUnsupported` / `corrupt`)
+  and parse-only facts, no pixel decode.
+* `QuirewiseImageRuntime.openInput(Uint8List) → Future<ImageInput>` and
+  `openInputReadAt(totalSize:, readAt:)` — open a browse source from copied
+  bytes or a positional reader. `openInput` copies before the Future returns.
+* `ImageInput.info()`, `frameInfo(index)`, `thumbnail(boxWidth:, boxHeight:,
+  frame:, orientation:, interpolation:, requireAlphaExact:)`,
+  `shareTo(runtime)`, `close()` — source facts, per-index frame/page facts,
+  fit-down NEAREST RGBA8 thumbnails with truthful source/orientation/
+  limitation flags, cross-context share and idempotent close.
+* `QuirewiseImageRuntime.formatCapabilities(String) → ImageFormatCapabilities`
+  — static per-format record (`png`, `apng`, `jpg`, `gif`, `webp`, `tiff`,
+  `psd`).
+* Value types: `ImageSourceInfo`, `ImageFrameInfo`, `ImageThumbnail`,
+  `ImageFormatCapabilities`; enums `ImageDetection`, `ImageSequenceKind`,
+  `ImageDefaultRole`, `ImageFrameKind`, `ImageAlphaKind`,
+  `ImageOrientationPolicy`, `ImageColourPolicy`,
+  `ImageThumbnailInterpolation`, `ImageThumbnailSource`; callback typedef
+  `ImageReadAt`.
+
+Naming: the package already exports `ImageSource` (the provenance enum), so
+the opened browse handle is `ImageInput` (native `QwiSource`) and the probe
+facts type is `ImageSourceInfo`.
+
+Browse symbols are resolved lazily on the first browse call and
+`qwi_browse_abi_check()` is called there. A pre-M6 library (e.g. 0.2.0) still
+loads and all pre-M6 calls work; browse calls fail with
+`ImageFailure.unsupported` / detail `capability.missing`. A library exporting
+browse symbols with a mismatching layout throws
+`QuirewiseIncompatibleLibraryException`. `ImageFailure` gained the appended
+`stale` and `timeout` values (statuses 15/16; produced by the M6-3 job API).
+
+See [docs/DART_INTEGRATION.md](../../docs/DART_INTEGRATION.md) (access, lifetime,
+ownership, error map, examples) and
+[docs/DART_CAPABILITIES.md](../../docs/DART_CAPABILITIES.md) (per-format Dart
+table split by editing vs browse path). The browse calls are still
+synchronous FFI on the calling isolate inside Future-returning wrappers; the
+M6-3 async/executor surface is described below.
+
+## M6-2 view additions (appended to ABI major 1)
+
+The read-only view surface (native `qwi_view_*`, same `qwi_browse.h`) is
+exposed on the same runtime; the M6-1 API above is unchanged and source
+compatible.
+
+* `ImageInput.createView({ImageOrientationPolicy orientation = apply}) →
+  Future<ImageView>` — a read-only view over the input.  It keeps the source's
+  immutable content alive: closing the input/runtime does not invalidate an
+  open view.  `ImageView.close()` is idempotent.
+* `ImageView.estimate(ImageViewRequest) → Future<ImageViewCost>` and
+  `ImageView.render(ImageViewRequest) → Future<ImageViewResult>` — a viewport
+  (or a tile inside it) at a positive rational scale, a signed Q32.32 origin in
+  scaled-display pixels and a frame/page index.  All-zero tile fields mean
+  "whole viewport".  `q32FromPixels(num)` / `pixelsFromQ32(int)` convert the
+  signed Q32.32 origin; the fraction floors (no sub-pixel interpolation).
+* `QuirewiseImageRuntime.setBudget(ImageBudget) → Future<void>` — context
+  budget caps for source/decoded/working/output/cache bytes and live jobs.
+  Zero restores defaults; above-ceiling values → `outOfRange` /
+  `budget.<category>` atomically; a request exceeding a cap is refused before
+  decode with `tooLarge` / `budget.<category>` and publishes nothing.
+* Value types: `ImageViewRequest` (viewport, tile, rational scale, signed
+  Q32.32 origin, frame), `ImageViewResult` (Dart-owned RGBA8 `raster`, `flags`
+  with `nativeRegion`/`postCrop`/`fromCache`/`orientationApplied`/`scaled`
+  getters, `generation`, `decodedBytes`/`workingBytes`/`outputBytes`/
+  `cacheBytes`), `ImageViewCost` (same geometry/flags without allocating;
+  `decodedBytes` is conservative for some codecs), `ImageBudget`.
+* The M6-2 view symbols are resolved lazily after the browse gate: a library
+  with M6-1 browse but no view symbols still serves every M6-1 call, while
+  `createView`/`setBudget` fail `unsupported` / `capability.missing`.  The five
+  view structures are Dart-size-checked and header-validated per call; they are
+  **not** part of the seven-structure `qwi_browse_abi_check()` layout gate.
+* Every successful M6-2 render reports `POST_CROP` (full decode, then map).
+  `NATIVE_REGION` and `FROM_CACHE` are never set (no codec region path, no
+  cache; `cacheBytes` 0).  No asynchronous executor/cancel/job API exists in
+  M6-2: calls run synchronously on the calling isolate; `generation` is the
+  per-view render counter only.
+
+See [docs/DART_INTEGRATION.md](../../docs/DART_INTEGRATION.md) §3 (view
+geometry, flags, counters, budget, errors) and
+[docs/DART_CAPABILITIES.md](../../docs/DART_CAPABILITIES.md) (view path).
+
+## M6-3 async additions (appended to ABI major 1)
+
+The M6-3 surface has two levels:
+
+* **Sync wrappers on the same runtime** — `ImageCache`, `ImageExecutor`,
+  `ImageJob` and `runtime.shutdown()/accounting()`, mirroring
+  `qwi_cache_*`, `qwi_executor_*`, `qwi_job_*`, `qwi_context_shutdown`,
+  `qwi_context_accounting`. `ImageInput.createView` gained optional `cache`
+  and `revision`. These still call native synchronously on the caller's
+  isolate (the caller is responsible for any isolate work).
+* **`QuirewiseBrowseSession`** — the async browsing API. It owns a worker
+  isolate with its own `QuirewiseImageRuntime` context, one native executor
+  (`workers`, `queueDepth`, `maxLiveJobs`, `prefetch` off by default) and one
+  output cache (`cacheBudget`). `probe`, `openInput`, `frameInfo`,
+  `thumbnail`, `createView`, `estimate`, `submit`, `cancel`, `poll`,
+  `accounting`, `cacheStats`, `close` all run as worker messages; the caller
+  isolate only exchanges messages and receives `TransferableTypedData`
+  copied into Dart-owned `Uint8List` results.
+  `BrowseView.submit(req)` returns a `BrowseJob` whose `result` Future
+  completes with the newest request's pixels or throws `stale`/`cancelled`/
+  the native failure. `job.cancel()` returns immediately and never delivers
+  pixels; `session.close()` fails outstanding jobs with
+  `cancelled`/`job.cancelled` and is idempotent.
+
+Value types: `ImageCacheStats`, `ImageAccounting` (live/peak source, decoded,
+working, cache, output, job-metadata; cache hits/misses/evictions;
+decode/copy calls; `scratchUnknown`/`scratchPeakBytes` — scratch is untracked
+so `scratchPeakBytes == -1`), `ImageJobState` (`queued`, `running`,
+`succeeded`, `failed`, `cancelled`), `BrowseSessionOptions`, `BrowseInput`,
+`BrowseView`, `BrowseJob`.
+
+Dart copy accounting is separate from native accounting:
+`session.dartCopyBytes`/`dartCopyCount` count delivered pixel outputs,
+`dartInputBytes` counts encoded inputs sent to the worker. Neither is part of
+`ImageAccounting`.
+
+See [docs/DART_INTEGRATION.md](../../docs/DART_INTEGRATION.md) §8 for the
+worker-isolate model, generation/newest-wins rules, cache/revision keys,
+cancellation granularity per format, accounting categories and limits.
+`examples/dart/bin/qwi_browse_workload.dart` replays a JSON workload manifest
+(open/view/switch/request/pan/zoom/prefetch/cancel/await/close) and emits a
+JSON timing/counter report.
+
+## M6-4 animation timeline additions (appended to ABI major 1)
+
+`ImageInput.timeline()` → `ImageTimeline` for animated APNG, GIF and animated
+WebP only (static PNG/JPEG, multi-page TIFF and cover-only sources throw
+`unsupported` / `timeline.not_animated`).  The timeline is a read-only timing
+plan; the host owns the clock — the package adds no timer or thread.
+
+* `ImageTimeline.info()` → `ImageTimelineInfo` (`frameCount` animation frames
+  cover-excluded, `hasLoop`, `loops` — `hasLoop && loops == 0` is infinite —
+  `totalDurationMs`, plus `isInfinite`/`iterationCount` conveniences).
+* `ImageTimeline.frame(animationIndex)` / `frames()` → `ImageTimelineFrame`
+  (`frameIndex`, `delayMs`, `startMs`, `viewFrameIndex`).
+  `viewFrameIndex = animationIndex + (hasCover ? 1 : 0)`; render a timeline
+  frame through the ordinary view with `ImageViewRequest.frame =
+  viewFrameIndex` (a separate APNG cover is view frame 0, excluded from the
+  timeline). `ImageTimeline.seekIndex(i)` → frame i at iteration 0 start.
+* `ImageTimeline.positionAt(timeMs)` → `ImageTimelinePosition` with
+  `frameIndex`, `frameDelayMs`, `iteration`, `localMs` (**iteration-local**,
+  0..total-1), `frameStartMs` (offset in one iteration), `iterationStartMs`,
+  and `frameLocalMs` (time within the frame = localMs - frameStartMs).
+  Boundaries start the next frame/iteration; infinite wraps; finite time
+  at/past the end throws `outOfRange` / `timeline.time`; an out-of-range
+  animation index throws `outOfRange` / `frame.index`.  All-zero delays:
+  only t=0 is valid.  `ImageTimeline.close()` is idempotent; timelines are
+  context-owned and keep their source content alive.  Queries still work
+  after `runtime.shutdown()`; creating a timeline returns `closed` /
+  `context.closed`.
+* `ImagePlayback(timeline)` is a small deterministic host-driven helper
+  (`elapsedMs`, `position()`, `advance(deltaMs)`, `reset()`); it never creates
+  a timer.  Rendering/timing/cancellation/alpha facts are in
+  [docs/DART_INTEGRATION.md](../../docs/DART_INTEGRATION.md) §9 and
+  [docs/DART_CAPABILITIES.md](../../docs/DART_CAPABILITIES.md).
+* `examples/dart/bin/qwi_frames.dart` walks timeline frames / TIFF pages,
+  prints timing and positions, simulates a stepped clock and can write PNG
+  frames.
 
 ## Install / load
 
@@ -80,7 +249,7 @@ Exported from `package:quirewise_image/quirewise_image.dart`:
 | `QuirewiseImage` | `openBytes(Uint8List) → Future<ImageProject>`, `fromRgba(Raster) → Future<ImageProject>`, `openIr(Uint8List, IrEncoding) → Future<ImageProject>`, `close()` |
 | `ImageProject` | `snapshot() → Future<ImageSnapshot>`, `duplicate(String id, {required int x, required int y}) → Future<String>`, `apply(String id, ImageOperation)`, `undo()`, `close()`; M3: `crop({required int x, required int y, required int width, required int height})`, `rotate({required int quarterTurns})`, `scale({required int numerator, required int denominator})` — all `Future<void>`, atomic, undoable |
 | `ImageSnapshot` | `instances` (`List<Instance>`), `instanceDetails` (`List<ImageInstance>`, includes `order`), `render() → Future<Raster>`, `encode(ImageOutput) → Future<Uint8List>`, `saveIr(IrEncoding) → Future<Uint8List>`, `close()`; M3: `diagnostics() → Future<SnapshotDiagnostics>` |
-| `QuirewiseImageRuntime` | implements `QuirewiseImage`; `static load({required String libraryPath, QuirewiseImageLimits limits = const ...})`; getters `libraryPath`, `librarySha256`, `libraryId`, `abiVersion`, `versionString`, `isClosed`, `capabilities`; M3: `encodeDiagnostics(ImageOutput target) → EncodeDiagnostics` (stateless) |
+| `QuirewiseImageRuntime` | implements `QuirewiseImage`; `static load({required String libraryPath, QuirewiseImageLimits limits = const ...})`; getters `libraryPath`, `librarySha256`, `libraryId`, `abiVersion`, `versionString`, `isClosed`, `capabilities`; M3: `encodeDiagnostics(ImageOutput target) → EncodeDiagnostics` (stateless); M6: `probe(bytes)`, `openInput(bytes)`, `openInputReadAt(...)`, `formatCapabilities(format)`, `setBudget(ImageBudget)` |
 | `ImageInstance` | `id`, `resource`, `x`, `y`, `order`; `toContractInstance()` |
 | `IrEncoding` | `text`, `binary` |
 | `ImageOutput` | `png` (lossless, any alpha), `jpeg` (lossy; opaque-only: requires every rendered alpha == 255, otherwise a native `ImageSdkException` with `code == ImageFailure.fidelityLoss`, `detail == 'encode.jpeg.alpha_not_opaque'`; nothing written, no flatten/drop/premultiply) |
@@ -89,7 +258,14 @@ Exported from `package:quirewise_image/quirewise_image.dart`:
 | `SnapshotDiagnostics` | M3: `source`, `lossySource`, `metadataDiscarded`, `exifOrientationPresent`, `exifOrientation` (raw 0..8, never applied), `opaque` (current canvas every alpha == 255; JPEG-export precondition) |
 | `EncodeDiagnostics` | M3: `target`, `lossy`, `requiresOpaque`, `metadataFree`, `orientationIgnored` — per-target facts for `encode()` |
 | `QuirewiseImageLimits` | `maxDimension`, `maxInstances`, `maxPixels`, `maxEncodedBytes`, `maxUndoDepth`; zero = default; explicit NULL/hard values documented in `docs/CAPABILITIES.md` |
-| `ImageFailure` | enum: `incompatibleLibrary`, `malformed`, `unsupported`, `outOfRange`, `tooLarge`, `cancelled`, `closed`, `missingDialect`, `fidelityLoss`, `io`, `internal`, then `invalidArgument`, `memory`, `state`, `notFound` |
+| `ImageFailure` | enum: `incompatibleLibrary`, `malformed`, `unsupported`, `outOfRange`, `tooLarge`, `cancelled`, `closed`, `missingDialect`, `fidelityLoss`, `io`, `internal`, then `invalidArgument`, `memory`, `state`, `notFound`, and M6: `stale`, `timeout` |
+| `ImageInput` (M6-1) | browse source: `info()`, `frameInfo(index)`, `thumbnail(...)`, `shareTo(runtime)`, `close()`, `isClosed` |
+| `ImageSourceInfo` / `ImageFrameInfo` / `ImageThumbnail` / `ImageFormatCapabilities` (M6-1) | parse-only facts, per-index frame facts, thumbnail raster + flags, static per-format record |
+| `ImageView` (M6-2) | `estimate(ImageViewRequest)`, `render(ImageViewRequest)`, `close()`, `isClosed` |
+| `ImageViewRequest` / `ImageViewResult` / `ImageViewCost` / `ImageBudget` (M6-2) | request geometry (viewport/tile/scale/Q32.32 origin/frame), result raster + flags/counters + `generation`, estimate geometry/bytes, context budget caps |
+| `ImageCache` / `ImageExecutor` / `ImageJob` (M6-3 sync) | output cache stats/clear/setBudget/invalidateSource/invalidateRevision; executor create/submit/drain/setPrefetch/close; job poll/wait/result/cancel/close; `runtime.accounting()`, `runtime.shutdown(timeoutMs)` |
+| `ImageCacheStats` / `ImageAccounting` / `ImageJobState` (M6-3) | cache counters/limits; native live/peak byte categories + hits/misses/evictions/decodeCalls/copyCalls/scratch flag; job state enum |
+| `QuirewiseBrowseSession` / `BrowseSessionOptions` / `BrowseInput` / `BrowseView` / `BrowseJob` (M6-3 async) | worker-isolate session: `load`, `probe`, `openInput`, `createView`, `setPrefetch`, `setBudget`, `accounting`, `cacheStats`, cache controls, `drain`, `close`; input facts/frameInfo/thumbnail; view estimate/submit/render; job result/cancel/poll; Dart copy counters |
 | `ImageSdkException` / `ImageSdkError` | `code`, `operation`, `message`, `detail`; `ImageSdkError` adds `status` and `statusName` |
 | `QuirewiseLibraryLoadException`, `QuirewiseIncompatibleLibraryException` | loader failures (`ImageFailure.io` / `incompatibleLibrary`); the latter has `reportedAbi` and `expectedAbi` |
 | `verifySharedImage(QuirewiseImage sdk)` | The public Dart contract's acceptance flow, runnable against any runtime; throws `StateError` on a mismatch |
@@ -127,7 +303,7 @@ for the Dart region and frame selection APIs.
 first eleven names/order match; `invalidArgument`, `memory`, `state`,
 `notFound` cover native C statuses the proposal did not name.
 
-## Scope and limitations (ABI 1, package 0.2.0 / M3 slice)
+## Scope and limitations (ABI 1, package 0.3.0 / M6 complete)
 
 * Straight RGBA8 in memory; flat top-down tightly packed rows; alpha preserved
   verbatim; later placements overwrite earlier pixels byte-for-byte (no blend).
@@ -221,3 +397,48 @@ IR re-save, and JPEG provenance surviving transforms.
 
 See `docs/VERIFICATION.md` for the recorded run and `docs/LESSONS.md` for a
 guided tour, and `examples/dart/` for the runnable CLI editor and lessons.
+
+M6-1 additions are in `test/browse_test.dart`: probe classification and
+parse-only `ImageSourceInfo`/`ImageFrameInfo` facts (including the EXIF
+orientation and APNG frame mappings), thumbnail geometry/pixels/flags against
+the frozen NEAREST rule, `requireAlphaExact`, `openInputReadAt`, `shareTo`,
+capability records, idempotent close and the appended `stale`/`timeout`
+mapping. `examples/dart/bin/qwi_inspect.dart` and `qwi_thumbnails.dart` are
+headless pure-Dart examples for the same surface.
+
+M6-2 additions are in `test/view_test.dart` (15 tests; the full suite is 126):
+estimate/render parity for geometry, flags and counters; whole-viewport versus
+split-tile byte identity; rational scales 2/1, 3/2 and 2/3 against the frozen
+nearest mapping; negative and fractional Q32.32 origins with transparent
+outside fill; all 8 EXIF orientations versus the transposed stored pixels;
+APNG animation frames, cover APNG (cover index 0), GIF/WebP frames and TIFF
+pages; stable `view.viewport` / `view.tile` / `view.scale` / `frame.index`
+details; generation; view lifetime after source/runtime close; and the context
+budget (`budget.source`/`decoded`/`working`/`output`, ceiling validation,
+atomicity, handle reuse).  Its small view fixtures are under
+`test/fixtures/view/` (copies of the frozen M6 corpus items).
+`examples/dart/bin/qwi_viewport.dart` is the headless viewport/tile renderer.
+
+M6-3 additions are in `test/async_test.dart` (21 tests): sync cache hit/miss
+(`FROM_CACHE`, zero decoded/working), source-content/revision keys,
+invalidation/clear/budget, executor stale/poll/wait/result, prefetch opt-in
+and cache warming, `budget.live_jobs`/`executor.options`/drain, accounting
+, shutdown, plus async session probe/render parity, caller-isolate
+responsiveness during a 4K job (timer gaps), queued and running cancellation,
+A→B→A out-of-order stale suppression, close-during-flip, cache and prefetch
+through the session, Dart copy counting and session live-jobs budget.
+M6-3 test fixtures include 4K PNG/JPEG images and an alternate 9x7 PNG under
+`test/fixtures/view/png/`.
+
+M6-4 additions are in `test/timeline_test.dart` (10 tests): APNG
+anim-blend-dispose facts/positions (750 ms, loops 3, t=2249 → frame 4,
+iteration 2, local 749, frameLocal 49, 2250 → `timeline.time`); cover APNG
+cover exclusion + viewFrameIndex + rendering via view; GIF dispose2
+(580 ms, loops 3: 579 → frame 3 iteration 0 local 579 frameLocal 99, 580 →
+(0,1,0), 1740 → out of range); GIF optimized infinite (10000 → frame 1,
+iteration 22, local 100, frameLocal 40); WebP (700 ms, loops 2, 700 → (0,1,0),
+1400 → out of range); static PNG/JPEG/TIFF `timeline.not_animated`;
+seekIndex/frame-index mapping and distinct `frame.index` vs `timeline.time`;
+deterministic `ImagePlayback` stepping across every APNG frame and loop
+boundary; lifetime (source close, shutdown queries, refused create, idempotent
+close).  The timeline capability id is appended (40 total).

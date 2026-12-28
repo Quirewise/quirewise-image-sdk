@@ -11,6 +11,8 @@
 #include <cstring>
 #include <vector>
 
+#include "browse_checks.h"
+
 namespace {
 
 int failures = 0;
@@ -50,7 +52,7 @@ bool render_equals(const QwiSnapshot* snapshot, const std::vector<std::uint8_t>&
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
     QwiAbiCheck expected = QWI_ABI_CHECK_INIT;
     QwiAbiInfo abi{};
@@ -198,6 +200,14 @@ int main()
     qwi_snapshot_release(shared);
     qwi_project_release(project);
     qwi_context_release(context);
+
+    if (argc > 1) {
+        failures += qwi_consumer_browse_checks(argv[1]);
+        failures += qwi_consumer_view_checks(argv[1]);
+        failures += qwi_consumer_timeline_checks(argv[1]);
+    } else {
+        std::printf("external C++ consumer: browse corpus checks skipped (pass the corpus directory as argv[1])\n");
+    }
 
     if (failures != 0) {
         std::fprintf(stderr, "external C++ consumer: %d failure(s)\n", failures);

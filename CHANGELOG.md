@@ -4,6 +4,92 @@ All notable changes to the Quirewise Image SDK product repository are
 recorded here. The native ABI major and the Dart package version are versioned
 separately from the Quirewise IR and Image libraries.
 
+## 0.3.0
+
+Read-only browse release (M6-1 .. M6-4) on ABI major 1.  Native product and
+Dart package are 0.3.0.  **85 exports, 40 capability ids**; statuses 15
+`QWI_E_STALE` (`stale`) and 16 `QWI_E_TIMEOUT` (`timeout`) are appended.  All
+M2/M3 signatures, structure layouts and numeric values are unchanged; M6
+appends symbols, a separate `qwi_browse_abi_check` gate, structures and
+capability ids only.
+
+### M6-1 - source probing, frame facts, thumbnails
+
+* `qwi_probe_bytes` / `qwi_probe_readat`, `qwi_source_open_bytes` /
+  `open_readat` / `share` / `release` / `info` / `frame_info` / `thumbnail`,
+  `qwi_format_capabilities`, `qwi_browse_abi_check`; new structures
+  `QwiSourceInfo`, `QwiFrameInfo`, `QwiThumbnailOptions`, `QwiThumbnailInfo`,
+  `QwiFormatCapabilities`, `QwiSourceOptions`, `QwiBrowseAbiCheck` /
+  `QwiBrowseLayout`.  Parse-only source/sequence facts (frames, covers, pages,
+  layers, alpha, orientation, limitations), format capability records and
+  boundary-safe NEAREST thumbnails with `QWI_THUMB_OPTION_REQUIRE_ALPHA_EXACT`.
+  Caps `probe.info`, `probe.locatable`, `thumbnail`, `orientation.apply`,
+  `format.capabilities` (55 exports after M6-1).
+
+### M6-2 - view, estimate, budget
+
+* `QwiView`: `qwi_view_create` / `render` / `estimate` / `release` and
+  `qwi_context_set_budget`.  Viewport tiles with the frozen nearest mapping,
+  rational scale, tile and origin, orientation and colour policy; `QwiViewOptions`
+  (40 bytes since M6-3; the 36-byte M6-2 layout is still accepted as legacy),
+  `QwiViewRequest`, `QwiViewResult`, `QwiViewCost`, `QwiBudget`.
+  Caps `view`, `view.scale`, `view.estimate`, `view.orientation`, `budget.set`
+  (60 exports after M6-2).
+
+### M6-3 - executor, jobs, prefetch, cache, accounting, shutdown
+
+* `qwi_executor_create` / `submit` / `drain` / `set_prefetch` / `release`,
+  `qwi_job_poll` / `wait` / `result` / `cancel` / `release`,
+  `qwi_cache_create` / `stats` / `clear` / `set_budget` / `invalidate_source` /
+  `invalidate_generation` / `release`, `qwi_context_shutdown`,
+  `qwi_context_accounting`.
+* Job states, per-view uint64 generation and `QWI_E_STALE`, cancel from any
+  thread (queued immediately; running cooperatively at decoder polls), prefetch
+  off by default and cancelled eagerly by a current request,
+  `QWI_E_LIMIT budget.live_jobs`.
+* Output-tile-only LRU cache keyed by content tag, revision, frame,
+  orientation, colour, output kind, scale, viewport/tile and origins; truthful
+  `FROM_CACHE`; reader-backed sources are never cached.
+* Accounting (source / decoded / working / cache / output / job metadata
+  live+peak, cache/decode/copy counters) with codec scratch explicitly unknown;
+  context shutdown refuses all new work (`QWI_E_CLOSED` `context.closed`).
+* Caps `executor`, `job.cancel`, `job.generation`, `prefetch`, `cache`,
+  `accounting`, `context.shutdown` (79 exports / 39 capability ids after M6-3).
+
+### M6-4 - timeline
+
+* Host-clocked animation timeline: `qwi_timeline_create` / `release` / `info` /
+  `frame` / `at` / `seek_index`, `QwiTimelineInfo`, `QwiTimelineFrame`,
+  `QwiTimelinePosition`.  APNG / GIF / animated WebP timing facts, per-frame
+  delays/starts, loop wrap (infinite / N iterations / one play), `timeline.time`
+  at the finite end, animation-frame indexes (cover excluded, `view_frame_index`
+  mapping), `local_ms` iteration-local plus `frame_local_ms`; static PNG/JPEG and
+  multi-page TIFF -> `timeline.not_animated`.  Cap `timeline` (85 exports / 40
+  capability ids after M6-4).
+
+### Dart and documentation
+
+* Dart package `quirewise_image` 0.3.0: M6 browse/session, view, executor jobs,
+  cache, accounting, shutdown and timeline APIs; examples `qwi_inspect`,
+  `qwi_thumbnails`, `qwi_viewport`, `qwi_browse_workload`, `qwi_frames`;
+  `docs/DART_INTEGRATION.md` and `docs/DART_CAPABILITIES.md`.
+* Documentation: API.md sections 11-14 (M6), ABI.md export/layout records,
+  CAPABILITIES matrix, VERIFICATION.md M6 record, BUILDING notes, README M6
+  capabilities / docs index / examples.
+
+### Known limits
+
+* View output is POST_CROP only; no native region decode for the rendered tile.
+* Cancellation is cooperative at decoder cancel polls (queued cancel is
+  immediate); running jobs stop at the next poll.
+* Reader-backed sources are never cached; the cache stores rendered output tiles
+  only (no decoded-raster cache); codec scratch bytes are unaccounted
+  (`QWI_ACCOUNTING_FLAG_SCRATCH_UNKNOWN`, UINT64_MAX).
+* TIFF RGBA ExtraSamples=2 straight alpha is exact; ExtraSamples=1 associated
+  alpha is still flattened and flagged `QWI_LIMIT_ALPHA_NOT_PRESERVED`.
+* Colour is unmanaged (codec sample values; no ICC/gamma).
+* Timeline is host-clocked (no timers, threads or audio), animation frames only.
+
 ## 0.2.0
 
 - Add bounded snapshot rendering and read-only indexed previews in C and Dart.

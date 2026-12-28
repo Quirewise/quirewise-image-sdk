@@ -280,9 +280,9 @@ typedef struct QwiBuffer QwiBuffer;
 #define QWI_ABI_VERSION 1u
 
 #define QWI_VERSION_MAJOR 0
-#define QWI_VERSION_MINOR 2
+#define QWI_VERSION_MINOR 3
 #define QWI_VERSION_PATCH 0
-#define QWI_VERSION_STRING "0.2.0"
+#define QWI_VERSION_STRING "0.3.0"
 
 /* Stable identity of this native library (not a path, not a package name). */
 #define QWI_LIBRARY_ID "quirewise_image_sdk"
@@ -323,7 +323,9 @@ typedef enum QwiStatus {
     QWI_E_OUT_OF_RANGE = 12,    /* numeric argument outside its valid domain */
     QWI_E_FIDELITY = 13,        /* a lossy/limiting target cannot preserve the data
                                  * (JPEG export of non-opaque pixels); nothing written */
-    QWI_E_CANCELLED = 14
+    QWI_E_CANCELLED = 14,       /* a preview read was cancelled */
+    QWI_E_STALE = 15,           /* a browse job result was superseded (M6-3) */
+    QWI_E_TIMEOUT = 16          /* a browse wait/shutdown timed out (M6-3) */
 } QwiStatus;
 
 /* Coarse stable failure family.  Values 1..11 match the Dart binding's
@@ -356,7 +358,7 @@ QWI_API unsigned int qwi_abi_version(void);
  * library.  Never NULL, never freed. */
 QWI_API const char *qwi_abi_library_id(void);
 
-/* Release version of the linked library ("0.2.0"), never NULL, never freed. */
+/* Release version of the linked library ("0.3.0"), never NULL, never freed. */
 QWI_API const char *qwi_version_string(void);
 
 /* Size and alignment of every public value structure that crosses the ABI.
@@ -1115,5 +1117,10 @@ QWI_API void qwi_buffer_release(QwiBuffer *buffer);
 #ifdef __cplusplus
 }
 #endif
+
+/* M6 read-only browse additions (ABI major 1, append-only): source/probe,
+ * frame facts and thumbnails.  qwi_browse.h includes this header itself, so
+ * including either header is enough. */
+#include "quirewise/image_sdk/qwi_browse.h"
 
 #endif /* QUIREWISE_IMAGE_SDK_QWI_H */

@@ -12,6 +12,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "browse_checks.h"
+
 static int failures = 0;
 
 #define CHECK(condition)                                                        \
@@ -60,7 +62,7 @@ static int expect_rgba(const QwiSnapshot *snapshot, const uint8_t *expected, siz
     return result;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     QwiAbiCheck check = QWI_ABI_CHECK_INIT;
     QwiAbiInfo abi;
@@ -238,6 +240,14 @@ int main(void)
     qwi_project_release(reopened);
     qwi_project_release(project);
     qwi_context_release(context);
+
+    if (argc > 1) {
+        failures += qwi_consumer_browse_checks(argv[1]);
+        failures += qwi_consumer_view_checks(argv[1]);
+        failures += qwi_consumer_timeline_checks(argv[1]);
+    } else {
+        printf("external C consumer: browse corpus checks skipped (pass the corpus directory as argv[1])\n");
+    }
 
     if (failures != 0) {
         fprintf(stderr, "external C consumer: %d failure(s)\n", failures);

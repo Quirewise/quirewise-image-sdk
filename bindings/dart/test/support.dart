@@ -68,6 +68,27 @@ const List<String> expectedCapabilities = <String>[
   'render.region',
   'preview.indexed',
   'preview.rows',
+  // M6-1 browse capabilities appended by the read-only browse header.
+  'probe.info',
+  'probe.locatable',
+  'thumbnail',
+  'orientation.apply',
+  'format.capabilities',
+  // M6-2 view/budget capabilities appended by the view header.
+  'view',
+  'view.scale',
+  'view.estimate',
+  'view.orientation',
+  'budget.set',
+  // M6-3 async/cache/accounting capabilities appended by the async header.
+  'executor',
+  'job.cancel',
+  'job.generation',
+  'prefetch',
+  'cache',
+  'accounting',
+  'context.shutdown',
+  'timeline',
 ];
 
 /// Loads a fresh runtime from the explicit [QWI_LIBRARY] path.
