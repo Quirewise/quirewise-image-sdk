@@ -58,15 +58,13 @@ static void qwi_view_lock_release(QwiViewLock *lock)
 #endif
 
 #if !defined(_WIN32)
-/* M7 prefetch policy: read-ahead is only for the sequential PNG stream (the
- * 324 MB-class sequential bottleneck).  Random-access codecs (BMP, TIFF,
- * BigTIFF) and JPEG must not read unrelated bytes: their 256px blocks would
- * otherwise pull an 8 MiB ring.  Fallback/thumbnail paths keep synchronous
- * reads. */
+/* Only path-owned sequential PNG and large JPEG streams use buffering.
+ * JPEG uses a small synchronous window. Random-access formats stay direct. */
 static int qwi_view_prefetch_allowed(const QwiViewPlan *plan, const QwiSource *source)
 {
-    return plan->native_stream != 0 && plan->stream_path == 3u && source != NULL &&
-           strcmp(source->info.format, "png") == 0;
+    return plan->native_stream != 0 && source != NULL &&
+           ((plan->stream_path == 3u && strcmp(source->info.format, "png") == 0) ||
+            (source->total_size >= 8u * 1024u * 1024u && strcmp(source->info.format, "jpg") == 0));
 }
 #endif
 

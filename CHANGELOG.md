@@ -36,6 +36,8 @@ ABI major remains 1 and all 0.3.0 signatures/layouts are unchanged.
   whole-viewport pan/zoom (whole scaled image when it fits, otherwise viewport
   plus pan margin); 256px sub-tiles stay on the direct session-index path and
   exact-tile cache.
+* Large JPEG files opened by path on POSIX use a budgeted 128 KiB read
+  window during native decoding. This reduces small reads on shared filesystems.
 * POSIX read-ahead: 8 MiB ring + 1 MiB chunk for sequential PNG streams on
   SDK-owned path sources only (never BMP/TIFF/BigTIFF/JPEG/fallback/custom
   readers/Windows); 9 MiB admitted to working before start and released on

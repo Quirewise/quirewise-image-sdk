@@ -687,6 +687,7 @@ static int qwi_file_open_state(const char *utf8_path, QwiFileReader **out_reader
  * additional I/O and are not counted again, so bytes_read == bytes_requested
  * for successful reads.  Outside the prefetch window (open/probe/plan/fallback
  * or host readers) the counters keep their callback-call meaning. */
+#define QWI_JPEG_WINDOW (128u * 1024u)
 #define QWI_FILE_PREFETCH_CAP (8u * 1024u * 1024u)
 #define QWI_FILE_PREFETCH_CHUNK (1u * 1024u * 1024u)
 #define QWI_FILE_PREFETCH_TOTAL (QWI_FILE_PREFETCH_CAP + QWI_FILE_PREFETCH_CHUNK)
@@ -901,6 +902,33 @@ static size_t qwi_file_read_at(void *user, uint64_t offset, uint8_t *dst, size_t
     if (reader == NULL || offset > reader->size || (uint64_t)len > reader->size - offset) {
         return 0u;
     }
+    /* Coalesce small positional JPEG reads only during a native decode.
+     * The lock protects the entire fill/copy against another view or close. */
+    if (reader->source != NULL && strcmp(reader->source->info.format, "jpg") == 0) {
+        size_t copied = 0u;
+        pthread_mutex_lock(&reader->data_lock);
+        if (reader->prefetch_active && reader->cap == QWI_JPEG_WINDOW) {
+            while (copied < len) {
+                uint64_t pos = offset + copied;
+                size_t skip, take;
+                if (pos < reader->ring_start || pos - reader->ring_start >= reader->ring_len) {
+                    uint64_t remaining = reader->size - pos;
+                    size_t want = remaining < reader->cap ? (size_t)remaining : reader->cap;
+                    reader->ring_start = pos;
+                    reader->ring_len = qwi_file_pread_sync(reader, pos, reader->ring, want, 1);
+                    if (reader->ring_len == 0u) break;
+                }
+                skip = (size_t)(pos - reader->ring_start);
+                take = reader->ring_len - skip;
+                if (take > len - copied) take = len - copied;
+                memcpy(dst + copied, reader->ring + skip, take);
+                copied += take;
+            }
+            pthread_mutex_unlock(&reader->data_lock);
+            return copied;
+        }
+        pthread_mutex_unlock(&reader->data_lock);
+    }
     if (!reader->prefetch_active) {
         /* Outside a decode the normal read callback counts the request. */
         return qwi_file_pread_sync(reader, offset, dst, len, 0);
@@ -1057,6 +1085,28 @@ int qwi__source_prefetch_start(QwiSource *source)
         pthread_mutex_unlock(&reader->control);
         return 0;
     }
+    if (strcmp(source->info.format, "jpg") == 0) {
+        if (qwi__memory_admit_total(source->context, QWI_JPEG_WINDOW, 1) != QWI_OK) {
+            pthread_mutex_unlock(&reader->control);
+            return 0;
+        }
+        ring = (uint8_t *)malloc(QWI_JPEG_WINDOW);
+        if (ring == NULL) {
+            qwi__memory_unreserve(source->context, QWI_JPEG_WINDOW);
+            pthread_mutex_unlock(&reader->control);
+            return 0;
+        }
+        pthread_mutex_lock(&reader->data_lock);
+        reader->ring = ring;
+        reader->ring_len = 0u;
+        reader->cap = QWI_JPEG_WINDOW;
+        reader->prefetch_active = 1;
+        source->reader_io_self_counted = 1u;
+        pthread_mutex_unlock(&reader->data_lock);
+        qwi__memory_commit(source->context, QWI_ACCT_WORKING, QWI_JPEG_WINDOW);
+        pthread_mutex_unlock(&reader->control);
+        return 1;
+    }
     if (qwi__memory_admit_total(source->context, QWI_FILE_PREFETCH_TOTAL, 1) != QWI_OK) {
         pthread_mutex_unlock(&reader->control);
         return 0;
@@ -1141,7 +1191,8 @@ void qwi__source_prefetch_stop(QwiSource *source)
     reader->ring_len = 0u;
     pthread_mutex_unlock(&reader->data_lock);
     source->reader_io_self_counted = 0u;
-    qwi__memory_free(source->context, QWI_ACCT_WORKING, QWI_FILE_PREFETCH_TOTAL);
+    qwi__memory_free(source->context, QWI_ACCT_WORKING,
+                     reader->cap == QWI_JPEG_WINDOW ? QWI_JPEG_WINDOW : QWI_FILE_PREFETCH_TOTAL);
     free(ring);
     free(chunk);
     pthread_mutex_unlock(&reader->control);

@@ -746,6 +746,7 @@ static void test_fallback_accounting(void)
     }
     set_total_budget(context, need - 1u);
     before = get_reader_stats(source, 1);
+    CHECK(before.calls > 0u && before.bytes_read == before.bytes_requested);
     {
         QwiViewPath p2 = QWI_VIEW_PATH_INIT;
         QwiViewResult r = view_result_init();

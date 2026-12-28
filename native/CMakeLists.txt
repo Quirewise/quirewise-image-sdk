@@ -39,8 +39,19 @@ endif()
 include(CheckCSourceCompiles)
 unset(QWI_HAVE_IMAGE_STREAM_PLAN CACHE)
 set(_qwi_save_required_includes "${CMAKE_REQUIRED_INCLUDES}")
-get_target_property(_qwi_image_include_dirs Quirewise::Image INTERFACE_INCLUDE_DIRECTORIES)
-set(CMAKE_REQUIRED_INCLUDES ${_qwi_image_include_dirs})
+# try_compile cannot resolve the parent project's build-interface targets.
+foreach(_qwi_dependency Quirewise::Image Quirewise::Types)
+    if(TARGET ${_qwi_dependency})
+        get_target_property(_qwi_dirs ${_qwi_dependency} INTERFACE_INCLUDE_DIRECTORIES)
+        foreach(_qwi_dir IN LISTS _qwi_dirs)
+            if(_qwi_dir MATCHES "^[$]<BUILD_INTERFACE:(.*)>$")
+                list(APPEND CMAKE_REQUIRED_INCLUDES "${CMAKE_MATCH_1}")
+            elseif(IS_ABSOLUTE "${_qwi_dir}")
+                list(APPEND CMAKE_REQUIRED_INCLUDES "${_qwi_dir}")
+            endif()
+        endforeach()
+    endif()
+endforeach()
 check_c_source_compiles(
     "#include <quirewise/image/pixels.h>
      int main(void) {
