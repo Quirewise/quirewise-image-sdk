@@ -1,4 +1,22 @@
-# Verification record - product 0.3.0 (M6 read-only browse, ABI 1)
+# Verification record for 0.4.0 (ABI 1)
+
+The Windows x64 (MinGW-w64) and Linux x64 (Ubuntu, GCC) release builds passed
+14 native SDK tests each for shared and static linkage. On each platform the
+Dart binding passed analysis and 147 tests against the shared library. The
+shared libraries export the same 91 API functions. External C11 and C++17
+consumers were built and run against each extracted static and shared kit.
+
+A 12000 x 9000 RGB PNG (324,162,068 bytes) was opened by path and rendered
+in a 1920 x 1080 viewport with a 128 MiB session budget and 32 MiB output
+cache. Each host completed 100 tile requests across four scales and a
+separate 20-cycle open/render/close run. Cached tile hits read zero source
+bytes. These observations apply to this workload. Image layout, orientation,
+compression and available memory can change the chosen path. See the
+[release notes](../CHANGELOG.md) for fallback and compatibility details.
+
+---
+
+## Historical verification record - product 0.3.0 (M6 read-only browse, ABI 1)
 
 Recorded for the 0.3.0 release on Windows x86_64 with MinGW-w64 GCC 15.2.0
 and CMake/Ninja, against the real Quirewise Image and TIFF trees.  Nothing was

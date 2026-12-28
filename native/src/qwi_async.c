@@ -252,6 +252,16 @@ void qwi__acct_add(QwiContext *context, uint32_t category, uint64_t bytes)
     if (context->acct_live[category] > context->acct_peak[category]) {
         context->acct_peak[category] = context->acct_live[category];
     }
+    {
+        uint64_t total = context->reserved_bytes;
+        uint32_t i;
+        for (i = 0u; i < (uint32_t)QWI_ACCT_CATEGORIES; ++i) {
+            total += context->acct_live[i];
+        }
+        if (total > context->total_peak_bytes) {
+            context->total_peak_bytes = total;
+        }
+    }
     qwi_lock_release(&sync->lock);
 }
 
@@ -305,6 +315,411 @@ void qwi__acct_counter(QwiContext *context, uint32_t counter, uint64_t delta)
         break;
     }
     qwi_lock_release(&sync->lock);
+}
+
+/* M7 unified session budget.  All helpers take the context lock exactly once;
+ * the lock is never held while a cache is touched (the pressure path collects
+ * cache handles under the lock and evicts after releasing it), so the
+ * cache->sync lock order used by cache accounting cannot deadlock. */
+
+static int qwi_pressure_evict(QwiContext *context);
+
+/* Total live bytes (accounted categories + in-flight reservations).  Lock held. */
+static uint64_t qwi_total_live_locked(const QwiContext *context)
+{
+    uint64_t total = context->reserved_bytes;
+    uint32_t i;
+
+    for (i = 0u; i < (uint32_t)QWI_ACCT_CATEGORIES; ++i) {
+        uint64_t live = context->acct_live[i];
+        if (total > UINT64_MAX - live) {
+            return UINT64_MAX;
+        }
+        total += live;
+    }
+    return total;
+}
+
+/* Admit bytes without releasing the context lock (for callers that already
+ * hold it and cannot run the pressure path).  No cache eviction; the caller
+ * must retry outside the lock when this returns 0. */
+static int qwi_admit_locked(QwiContext *context, uint64_t bytes)
+{
+    uint64_t total;
+    uint64_t budget;
+
+    if (bytes == 0u) {
+        return 1;
+    }
+    total = qwi_total_live_locked(context);
+    budget = context->budget_total_bytes;
+    if (budget != 0u && (total > budget || bytes > budget - total)) {
+        return 0;
+    }
+    if (bytes > UINT64_MAX - context->reserved_bytes) {
+        return 0;
+    }
+    context->reserved_bytes += bytes;
+    if (context->reserved_bytes > context->reserved_peak_bytes) {
+        context->reserved_peak_bytes = context->reserved_bytes;
+    }
+    total = qwi_total_live_locked(context);
+    if (total > context->total_peak_bytes) {
+        context->total_peak_bytes = total;
+    }
+    return 1;
+}
+
+QwiStatus qwi__memory_admit_total(QwiContext *context, uint64_t bytes, int reclaim)
+{
+    QwiSync *sync;
+    int attempts;
+
+    if (bytes == 0u) {
+        return QWI_OK;
+    }
+    if (context == NULL) {
+        return QWI_OK;
+    }
+    sync = (QwiSync *)context->sync;
+    if (sync == NULL) {
+        return QWI_OK;
+    }
+    for (attempts = 0;; ++attempts) {
+        uint64_t total;
+        uint64_t budget;
+        uint64_t available;
+
+        qwi_lock_acquire(&sync->lock);
+        total = qwi_total_live_locked(context);
+        budget = context->budget_total_bytes;
+        if (budget == 0u || (total <= budget && bytes <= budget - total)) {
+            if (bytes > UINT64_MAX - context->reserved_bytes) {
+                qwi_lock_release(&sync->lock);
+                return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "budget.total",
+                                 "the required session reservation overflows 64 bits");
+            }
+            context->reserved_bytes += bytes;
+            if (context->reserved_bytes > context->reserved_peak_bytes) {
+                context->reserved_peak_bytes = context->reserved_bytes;
+            }
+            total = qwi_total_live_locked(context);
+            if (total > context->total_peak_bytes) {
+                context->total_peak_bytes = total;
+            }
+            qwi_lock_release(&sync->lock);
+            return QWI_OK;
+        }
+        available = total >= budget ? 0u : budget - total;
+        qwi_lock_release(&sync->lock);
+        /* Pressure: stop prefetch, cancel stale work, evict invisible cache
+         * entries (one round), then retry admission.  Bounded so a fully
+         * pinned session refuses instead of spinning. */
+        if (reclaim != 0 && attempts < 256 && qwi_pressure_evict(context) != 0) {
+            continue;
+        }
+        return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "budget.total",
+                         "session needs %llu more bytes; total budget is %llu with "
+                         "%llu bytes available",
+                         (unsigned long long)bytes, (unsigned long long)budget,
+                         (unsigned long long)available);
+    }
+}
+
+void qwi__memory_unreserve(QwiContext *context, uint64_t bytes)
+{
+    QwiSync *sync;
+
+    if (context == NULL || bytes == 0u) {
+        return;
+    }
+    sync = (QwiSync *)context->sync;
+    if (sync == NULL) {
+        return;
+    }
+    qwi_lock_acquire(&sync->lock);
+    if (context->reserved_bytes >= bytes) {
+        context->reserved_bytes -= bytes;
+    } else {
+        context->reserved_bytes = 0u;
+    }
+    qwi_lock_release(&sync->lock);
+}
+
+void qwi__memory_commit(QwiContext *context, uint32_t category, uint64_t bytes)
+{
+    QwiSync *sync;
+
+    if (context == NULL || category >= (uint32_t)QWI_ACCT_CATEGORIES || bytes == 0u) {
+        return;
+    }
+    sync = (QwiSync *)context->sync;
+    if (sync == NULL) {
+        return;
+    }
+    qwi_lock_acquire(&sync->lock);
+    if (context->reserved_bytes >= bytes) {
+        context->reserved_bytes -= bytes;
+    } else {
+        context->reserved_bytes = 0u;
+    }
+    if (bytes > UINT64_MAX - context->acct_live[category]) {
+        context->acct_live[category] = UINT64_MAX;
+    } else {
+        context->acct_live[category] += bytes;
+    }
+    if (context->acct_live[category] > context->acct_peak[category]) {
+        context->acct_peak[category] = context->acct_live[category];
+    }
+    qwi_lock_release(&sync->lock);
+}
+
+void qwi__memory_free(QwiContext *context, uint32_t category, uint64_t bytes)
+{
+    QwiSync *sync;
+
+    if (context == NULL || category >= (uint32_t)QWI_ACCT_CATEGORIES || bytes == 0u) {
+        return;
+    }
+    sync = (QwiSync *)context->sync;
+    if (sync == NULL) {
+        return;
+    }
+    qwi_lock_acquire(&sync->lock);
+    if (context->acct_live[category] >= bytes) {
+        context->acct_live[category] -= bytes;
+    } else {
+        context->acct_live[category] = 0u;
+    }
+    qwi_lock_release(&sync->lock);
+}
+
+uint64_t qwi__memory_live(const QwiContext *context)
+{
+    QwiSync *sync;
+    uint64_t total;
+
+    if (context == NULL) {
+        return 0u;
+    }
+    sync = (QwiSync *)context->sync;
+    if (sync == NULL) {
+        return 0u;
+    }
+    qwi_lock_acquire(&sync->lock);
+    total = qwi_total_live_locked(context);
+    qwi_lock_release(&sync->lock);
+    return total;
+}
+
+void qwi__scratch_observe(QwiContext *context, uint64_t bytes, int known)
+{
+    QwiSync *sync;
+
+    if (context == NULL) {
+        return;
+    }
+    sync = (QwiSync *)context->sync;
+    if (sync == NULL) {
+        return;
+    }
+    qwi_lock_acquire(&sync->lock);
+    if (known != 0) {
+        if (bytes > context->scratch_peak_bytes) {
+            context->scratch_peak_bytes = bytes;
+        }
+        if (context->scratch_unknown_observed == 0u) {
+            context->scratch_unknown = 0u;
+        }
+    } else {
+        context->scratch_unknown_observed = 1u;
+        context->scratch_unknown = 1u;
+    }
+    qwi_lock_release(&sync->lock);
+}
+
+QwiStatus qwi__memory_admit(QwiContext *context, uint64_t work_bytes,
+                            uint64_t output_bytes)
+{
+    QwiStatus status;
+
+    if (work_bytes > UINT64_MAX - output_bytes) {
+        return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "budget.total",
+                         "the required session memory overflows 64 bits");
+    }
+    status = qwi__memory_admit_total(context, work_bytes + output_bytes, 1);
+    if (status != QWI_OK) {
+        return status;
+    }
+    qwi__memory_commit(context, QWI_ACCT_WORKING, work_bytes);
+    return QWI_OK;
+}
+
+void qwi__memory_release_reserved(QwiContext *context, uint64_t bytes)
+{
+    qwi__memory_unreserve(context, bytes);
+}
+
+/* ---- deferred internal-cache release ------------------------------------ */
+
+void qwi__cache_defer_release_locked(QwiContext *context, QwiCache *cache_handle)
+{
+    QwiHandle *handle = (QwiHandle *)(uintptr_t)cache_handle;
+
+    if (context == NULL || handle == NULL) {
+        return;
+    }
+    handle->deferred_next = (QwiHandle *)context->deferred_caches;
+    context->deferred_caches = handle;
+}
+
+void qwi__cache_defer_release(QwiContext *context, QwiCache *cache_handle)
+{
+    QwiSync *sync;
+
+    if (context == NULL || cache_handle == NULL) {
+        return;
+    }
+    sync = (QwiSync *)context->sync;
+    if (sync == NULL) {
+        return;
+    }
+    qwi_lock_acquire(&sync->lock);
+    qwi__cache_defer_release_locked(context, cache_handle);
+    qwi_lock_release(&sync->lock);
+}
+
+void qwi__cache_drain_deferred(QwiContext *context)
+{
+    if (context == NULL) {
+        return;
+    }
+    for (;;) {
+        QwiSync *sync = (QwiSync *)context->sync;
+        QwiHandle *handle = NULL;
+
+        if (sync == NULL) {
+            return;
+        }
+        qwi_lock_acquire(&sync->lock);
+        handle = (QwiHandle *)context->deferred_caches;
+        if (handle != NULL) {
+            context->deferred_caches = handle->deferred_next;
+            handle->deferred_next = NULL;
+        }
+        qwi_lock_release(&sync->lock);
+        if (handle == NULL) {
+            return;
+        }
+        qwi_cache_release((QwiCache *)(void *)handle);
+    }
+}
+
+QwiStatus qwi_context_set_memory_budget(QwiContext *context,
+                                        const QwiMemoryBudget *budget)
+{
+    uint64_t bytes;
+    qwi__error_reset("qwi_context_set_memory_budget");
+    if (context == NULL || budget == NULL) {
+        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT,
+                         "argument.null",
+                         "qwi_context_set_memory_budget requires a context and budget");
+    }
+    if (budget->struct_size != (uint32_t)sizeof(*budget) ||
+        budget->version != (uint32_t)QWI_BROWSE_API_VERSION) {
+        return qwi__fail(QWI_E_ABI, QWI_ERROR_INCOMPATIBLE_LIBRARY,
+                         "browse.struct_size",
+                         "QwiMemoryBudget has an incompatible size or version");
+    }
+    if (budget->reserved[0] != 0u || budget->reserved[1] != 0u) {
+        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT,
+                         "browse.reserved", "QwiMemoryBudget.reserved must be 0");
+    }
+    bytes = budget->max_total_bytes != 0u ? budget->max_total_bytes
+                                          : (uint64_t)QWI_BROWSE_DEFAULT_TOTAL_BYTES;
+    if (bytes > (uint64_t)QWI_BROWSE_HARD_MAX_TOTAL_BYTES) {
+        return qwi__fail(QWI_E_OUT_OF_RANGE, QWI_ERROR_OUT_OF_RANGE,
+                         "budget.total",
+                         "max_total_bytes %llu exceeds the hard ceiling %llu",
+                         (unsigned long long)bytes,
+                         (unsigned long long)QWI_BROWSE_HARD_MAX_TOTAL_BYTES);
+    }
+    qwi__sync_lock(context);
+    context->budget_total_bytes = bytes;
+    qwi__sync_unlock(context);
+    return QWI_OK;
+}
+
+QwiStatus qwi_context_memory_usage(const QwiContext *context,
+                                   QwiMemoryUsage *out_usage)
+{
+    QwiContext *mutable_context = (QwiContext *)(uintptr_t)context;
+    uint64_t live;
+    uint32_t i;
+    size_t legacy_size = offsetof(QwiMemoryUsage, source_live);
+    size_t write_size;
+
+    qwi__error_reset("qwi_context_memory_usage");
+    if (out_usage == NULL) {
+        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT,
+                         "argument.null",
+                         "qwi_context_memory_usage requires a non-NULL output");
+    }
+    if ((out_usage->struct_size != (uint32_t)sizeof(*out_usage) &&
+         out_usage->struct_size != (uint32_t)legacy_size) ||
+        out_usage->version != (uint32_t)QWI_BROWSE_API_VERSION) {
+        if (out_usage->struct_size == (uint32_t)sizeof(*out_usage) ||
+            out_usage->struct_size == (uint32_t)legacy_size) {
+            memset(out_usage, 0, out_usage->struct_size);
+        } else {
+            memset(out_usage, 0, sizeof(*out_usage));
+        }
+        return qwi__fail(QWI_E_ABI, QWI_ERROR_INCOMPATIBLE_LIBRARY,
+                         "browse.struct_size",
+                         "QwiMemoryUsage has an incompatible size or version");
+    }
+    write_size = (size_t)out_usage->struct_size;
+    if (context == NULL) {
+        memset(out_usage, 0, write_size);
+        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT,
+                         "argument.null",
+                         "qwi_context_memory_usage requires a context");
+    }
+    qwi__sync_lock(mutable_context);
+    live = mutable_context->reserved_bytes;
+    for (i = 0u; i < (uint32_t)QWI_ACCT_CATEGORIES; ++i) {
+        live += mutable_context->acct_live[i];
+    }
+    memset(out_usage, 0, write_size);
+    out_usage->struct_size = (uint32_t)write_size;
+    out_usage->version = (uint32_t)QWI_BROWSE_API_VERSION;
+    out_usage->flags = mutable_context->scratch_unknown != 0u
+                           ? (uint32_t)QWI_MEMORY_USAGE_FLAG_SCRATCH_UNKNOWN
+                           : 0u;
+    out_usage->budget_bytes = mutable_context->budget_total_bytes;
+    out_usage->total_live = live;
+    out_usage->total_peak = mutable_context->total_peak_bytes;
+    out_usage->reserved_live = mutable_context->reserved_bytes;
+    out_usage->reserved_peak = mutable_context->reserved_peak_bytes;
+    if (write_size >= sizeof(*out_usage)) {
+        out_usage->source_live = mutable_context->acct_live[QWI_ACCT_SOURCE];
+        out_usage->decoded_live = mutable_context->acct_live[QWI_ACCT_DECODED];
+        out_usage->working_live = mutable_context->acct_live[QWI_ACCT_WORKING];
+        out_usage->cache_live = mutable_context->acct_live[QWI_ACCT_CACHE];
+        out_usage->output_live = mutable_context->acct_live[QWI_ACCT_OUTPUT];
+        out_usage->job_live = mutable_context->acct_live[QWI_ACCT_JOB];
+        out_usage->source_peak = mutable_context->acct_peak[QWI_ACCT_SOURCE];
+        out_usage->decoded_peak = mutable_context->acct_peak[QWI_ACCT_DECODED];
+        out_usage->working_peak = mutable_context->acct_peak[QWI_ACCT_WORKING];
+        out_usage->cache_peak = mutable_context->acct_peak[QWI_ACCT_CACHE];
+        out_usage->output_peak = mutable_context->acct_peak[QWI_ACCT_OUTPUT];
+        out_usage->job_peak = mutable_context->acct_peak[QWI_ACCT_JOB];
+        out_usage->scratch_peak_bytes = mutable_context->scratch_unknown != 0u
+                                            ? UINT64_MAX
+                                            : mutable_context->scratch_peak_bytes;
+    }
+    qwi__sync_unlock(mutable_context);
+    return QWI_OK;
 }
 
 int qwi__context_is_shutdown(const QwiContext *context)
@@ -374,7 +789,7 @@ static void qwi_job_unref_locked(QwiJobObj *job)
         return;
     }
     if (job->view != NULL) {
-        qwi__view_unref(job->view);
+        qwi__view_unref_locked(job->view);
         job->view = NULL;
     }
     if (job->result_buffer != NULL) {
@@ -382,7 +797,7 @@ static void qwi_job_unref_locked(QwiJobObj *job)
         job->result_buffer = NULL;
     }
     if (job->context != NULL) {
-        qwi__acct_sub(job->context, QWI_ACCT_JOB, (uint64_t)sizeof(*job));
+        qwi__memory_free(job->context, QWI_ACCT_JOB, (uint64_t)sizeof(*job));
     }
     free(job);
 }
@@ -401,6 +816,7 @@ void qwi__job_payload_free(void *payload)
     qwi__sync_lock(context);
     qwi_job_unref_locked(job);
     qwi__sync_unlock(context);
+    qwi__cache_drain_deferred(context);
 }
 
 static void qwi_executor_unlink_job_locked(QwiExecutorObj *executor, QwiJobObj *job)
@@ -499,6 +915,73 @@ static void qwi_executor_begin_stop_locked(QwiExecutorObj *executor)
     qwi__sync_broadcast(executor->context);
 }
 
+/* Pressure policy, part 1: stop prefetch and cancel queued prefetch work on
+ * every executor of the context.  Lock held.  Running jobs on the same view
+ * that are already superseded (older generation) are stale: cancel them too
+ * so their working set is released before anything else is considered. */
+static int qwi_executor_cancel_superseded_locked(QwiContext *context)
+{
+    QwiHandle *handle;
+    int changed = 0;
+
+    for (handle = context->handles; handle != NULL; handle = handle->next) {
+        QwiExecutorObj *executor;
+        QwiJobObj *job;
+        if (handle->kind != (uint32_t)QWI_HANDLE_EXECUTOR || handle->released != 0u ||
+            handle->payload == NULL) {
+            continue;
+        }
+        executor = (QwiExecutorObj *)handle->payload;
+        if (executor->pref_head != NULL) {
+            qwi_executor_cancel_queued_prefetch_locked(executor);
+            changed = 1;
+        }
+        for (job = executor->jobs; job != NULL; job = job->jnext) {
+            if (job->state == (uint32_t)QWI_JOB_RUNNING && job->prefetch == 0u &&
+                job->view != NULL &&
+                job->generation < qwi__atomic_load64(&job->view->generation)) {
+                __atomic_store_n(&job->cancel_requested, 1, __ATOMIC_SEQ_CST);
+                changed = 1;
+            }
+        }
+    }
+    return changed;
+}
+
+/* Pressure policy, part 2: evict the least-recently-used (invisible) cache
+ * entries of every context cache.  A cache contributes at most one eviction
+ * per round so one large cache cannot starve the others.  Lock not held. */
+static int qwi_pressure_evict(QwiContext *context)
+{
+    QwiHandle *caches[64];
+    uint32_t count = 0u;
+    uint32_t i;
+    QwiHandle *handle;
+    uint64_t freed = 0u;
+
+    if (context == NULL || context->sync == NULL) {
+        return 0;
+    }
+    qwi__sync_lock(context);
+    if (qwi_executor_cancel_superseded_locked(context) != 0) {
+        /* Queued prefetch jobs were dropped and stale running jobs were asked
+         * to stop; let the caller retry admission while they drain. */
+        qwi__sync_broadcast(context);
+    }
+    for (handle = context->handles; handle != NULL && count < 64u; handle = handle->next) {
+        if (handle->kind == (uint32_t)QWI_HANDLE_CACHE && handle->released == 0u &&
+            handle->payload != NULL) {
+            caches[count++] = handle;
+        }
+    }
+    qwi__sync_unlock(context);
+    qwi__cache_drain_deferred(context);
+    for (i = 0u; i < count; ++i) {
+        freed += qwi__cache_evict_one_pressure((QwiCache *)(void *)caches[i]);
+    }
+    return freed != 0u ? 1 : 0;
+}
+
 static int qwi_executor_any_live_locked(QwiContext *context)
 {
     QwiHandle *handle;
@@ -575,6 +1058,7 @@ QwiStatus qwi_context_shutdown(QwiContext *context, uint32_t timeout_ms)
     qwi__sync_lock(context);
     drained = qwi_context_stop_locked(context, timeout_ms);
     qwi__sync_unlock(context);
+    qwi__cache_drain_deferred(context);
     if (!drained) {
         return qwi__fail(QWI_E_TIMEOUT, QWI_ERROR_STATE, "context.timeout",
                          "the context did not drain within the timeout");
@@ -582,728 +1066,4 @@ QwiStatus qwi_context_shutdown(QwiContext *context, uint32_t timeout_ms)
     return QWI_OK;
 }
 
-/* ---- worker ------------------------------------------------------------- */
-
-static int qwi_job_cancel_cb(void *argument)
-{
-    QwiJobObj *job = (QwiJobObj *)argument;
-    return __atomic_load_n(&job->cancel_requested, __ATOMIC_SEQ_CST) != 0;
-}
-
-static void qwi_job_capture_error_locked(QwiJobObj *job, QwiStatus status)
-{
-    QwiErrorInfo info;
-    memset(&info, 0, sizeof(info));
-    (void)qwi_error_get(&info);
-    job->error_status = status;
-    job->error_category = info.category;
-    job->error_detail[0] = '\0';
-    job->error_message[0] = '\0';
-    if (info.detail != NULL) {
-        strncpy(job->error_detail, info.detail, QWI_ERROR_DETAIL_MAX - 1u);
-        job->error_detail[QWI_ERROR_DETAIL_MAX - 1u] = '\0';
-    }
-    if (info.message != NULL) {
-        strncpy(job->error_message, info.message, QWI_ERROR_MESSAGE_MAX - 1u);
-        job->error_message[QWI_ERROR_MESSAGE_MAX - 1u] = '\0';
-    }
-}
-
-static void qwi_job_run(QwiJobObj *job)
-{
-    QwiContext *context = job->context;
-    QwiBuffer *buffer = NULL;
-    QwiViewResult result;
-    QwiStatus status;
-    int cancelled = 0;
-
-    memset(&result, 0, sizeof(result));
-    result.struct_size = (uint32_t)sizeof(result);
-    result.version = (uint32_t)QWI_BROWSE_API_VERSION;
-    cancelled = __atomic_load_n(&job->cancel_requested, __ATOMIC_SEQ_CST) != 0;
-    if (!cancelled) {
-        status = qwi__view_execute(job->view, &job->request, &job->plan, job->generation,
-                                   qwi_job_cancel_cb, job, &buffer, &result);
-    } else {
-        status = QWI_E_CANCELLED;
-    }
-    if (__atomic_load_n(&job->cancel_requested, __ATOMIC_SEQ_CST) != 0) {
-        cancelled = 1;
-    }
-
-    qwi__sync_lock(context);
-    if (cancelled || status == QWI_E_CANCELLED) {
-        job->state = (uint32_t)QWI_JOB_CANCELLED;
-        job->status = QWI_E_CANCELLED;
-        if (buffer != NULL) {
-            qwi__release_handle(buffer, QWI_HANDLE_BUFFER);
-            buffer = NULL;
-        }
-    } else if (status == QWI_OK) {
-        job->state = (uint32_t)QWI_JOB_SUCCEEDED;
-        job->status = QWI_OK;
-        job->result_buffer = buffer;
-        job->result_info = result;
-        buffer = NULL;
-    } else {
-        job->state = (uint32_t)QWI_JOB_FAILED;
-        job->status = status;
-        qwi_job_capture_error_locked(job, status);
-        if (buffer != NULL) {
-            qwi__release_handle(buffer, QWI_HANDLE_BUFFER);
-            buffer = NULL;
-        }
-    }
-    if (job->executor != NULL) {
-        QwiExecutorObj *executor = job->executor;
-        if (executor->live_jobs > 0u) {
-            executor->live_jobs--;
-        }
-        qwi_executor_unlink_job_locked(executor, job);
-    }
-    qwi__sync_broadcast(context);
-    qwi_job_unref_locked(job); /* drop the queue/worker reference */
-    qwi__sync_unlock(context);
-}
-
-#if defined(_WIN32)
-static DWORD WINAPI qwi_executor_worker(LPVOID argument)
-#else
-static void *qwi_executor_worker(void *argument)
-#endif
-{
-    QwiExecutorObj *executor = (QwiExecutorObj *)argument;
-    QwiContext *context = executor->context;
-
-    for (;;) {
-        QwiJobObj *job = NULL;
-        qwi__sync_lock(context);
-        for (;;) {
-            if (executor->queue_head != NULL) {
-                job = executor->queue_head;
-                executor->queue_head = job->qnext;
-                job->qnext = NULL;
-                if (executor->queued_count > 0u) {
-                    executor->queued_count--;
-                }
-                break;
-            }
-            if (executor->pref_head != NULL) {
-                job = executor->pref_head;
-                executor->pref_head = job->qnext;
-                job->qnext = NULL;
-                if (executor->queued_count > 0u) {
-                    executor->queued_count--;
-                }
-                break;
-            }
-            if (executor->stop != 0u) {
-                qwi__sync_unlock(context);
-                return 0;
-            }
-            (void)qwi__sync_wait_ms(context, QWI_WAIT_INFINITE);
-        }
-        job->state = (uint32_t)QWI_JOB_RUNNING;
-        qwi__sync_unlock(context);
-        qwi_job_run(job);
-    }
-}
-
-static void qwi_executor_join_threads(QwiExecutorObj *executor)
-{
-    uint32_t i;
-    for (i = 0u; i < executor->thread_count; ++i) {
-#if defined(_WIN32)
-        if (executor->threads[i] != NULL) {
-            qwi_thread_join(executor->threads[i]);
-            executor->threads[i] = NULL;
-        }
-#else
-        /* Only successfully started workers are counted. pthread_t has no null value. */
-        qwi_thread_join(executor->threads[i]);
-#endif
-    }
-    executor->thread_count = 0u;
-}
-
-void qwi__executor_payload_free(void *payload)
-{
-    QwiExecutorObj *executor = (QwiExecutorObj *)payload;
-    QwiContext *context;
-    if (executor == NULL) {
-        return;
-    }
-    context = executor->context;
-    qwi__sync_lock(context);
-    qwi_executor_begin_stop_locked(executor);
-    qwi__sync_unlock(context);
-    qwi_executor_join_threads(executor);
-    free(executor);
-}
-
-static QwiStatus qwi_executor_check_options(const QwiExecutorOptions *options,
-                                            QwiExecutorOptions *out)
-{
-    memset(out, 0, sizeof(*out));
-    out->struct_size = (uint32_t)sizeof(*out);
-    out->version = (uint32_t)QWI_BROWSE_API_VERSION;
-    if (options != NULL) {
-        if (options->struct_size != (uint32_t)sizeof(*options)) {
-            return qwi__fail(QWI_E_ABI, QWI_ERROR_INCOMPATIBLE_LIBRARY, "browse.struct_size",
-                             "QwiExecutorOptions struct_size is %u, library expects %u",
-                             (unsigned)options->struct_size, (unsigned)sizeof(*options));
-        }
-        if (options->version != (uint32_t)QWI_BROWSE_API_VERSION) {
-            return qwi__fail(QWI_E_ABI, QWI_ERROR_INCOMPATIBLE_LIBRARY, "browse.version",
-                             "QwiExecutorOptions version is %u, library expects %u",
-                             (unsigned)options->version, (unsigned)QWI_BROWSE_API_VERSION);
-        }
-        if (options->reserved[0] != 0u || options->reserved[1] != 0u) {
-            return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "browse.reserved",
-                             "QwiExecutorOptions.reserved must be 0");
-        }
-        if (options->prefetch_enabled > 1u) {
-            return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "argument.enum",
-                             "QwiExecutorOptions.prefetch_enabled must be 0 or 1");
-        }
-        if (options->worker_count > 64u || options->queue_depth > 4096u ||
-            options->max_live_jobs > 4096u) {
-            return qwi__fail(QWI_E_OUT_OF_RANGE, QWI_ERROR_OUT_OF_RANGE, "executor.options",
-                             "worker_count/queue_depth/max_live_jobs above the allowed ceiling");
-        }
-        *out = *options;
-    }
-    if (out->worker_count == 0u) {
-        out->worker_count = 1u;
-    }
-    if (out->queue_depth == 0u) {
-        out->queue_depth = 32u;
-    }
-    return QWI_OK;
-}
-
-QwiStatus qwi_executor_create(QwiContext *context, const QwiExecutorOptions *options,
-                              QwiExecutor **out_executor)
-{
-    QwiExecutorOptions parsed;
-    QwiExecutorObj *executor;
-    QwiHandle *handle;
-    QwiStatus status;
-    uint32_t i;
-
-    qwi__error_reset("qwi_executor_create");
-    if (out_executor != NULL) {
-        *out_executor = NULL;
-    }
-    if (context == NULL || out_executor == NULL) {
-        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "argument.null",
-                         "qwi_executor_create requires a context and an out_executor");
-    }
-    if (qwi__context_is_shutdown(context)) {
-        return qwi__fail_context_closed();
-    }
-    status = qwi_executor_check_options(options, &parsed);
-    if (status != QWI_OK) {
-        return status;
-    }
-    executor = (QwiExecutorObj *)calloc(1u, sizeof(*executor));
-    if (executor == NULL) {
-        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                         "out of memory allocating an executor");
-    }
-    executor->context = context;
-    executor->worker_count = parsed.worker_count;
-    executor->queue_depth = parsed.queue_depth;
-    executor->prefetch_enabled = parsed.prefetch_enabled;
-    executor->max_live_jobs = parsed.max_live_jobs;
-    handle = qwi__handle_new(context, QWI_HANDLE_EXECUTOR, executor);
-    if (handle == NULL) {
-        free(executor);
-        return qwi__last_status();
-    }
-    for (i = 0u; i < parsed.worker_count; ++i) {
-#if defined(_WIN32)
-        QwiThread thread = NULL;
-#else
-        QwiThread thread;
-#endif
-        if (!qwi_thread_start(&thread, (QwiWorkerFn)qwi_executor_worker, executor)) {
-            status = qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                               "could not start an executor worker thread");
-            qwi__sync_lock(context);
-            qwi_executor_begin_stop_locked(executor);
-            qwi__sync_unlock(context);
-            qwi_executor_join_threads(executor);
-            qwi__release_handle(handle, QWI_HANDLE_EXECUTOR);
-            return status;
-        }
-        executor->threads[executor->thread_count++] = thread;
-    }
-    *out_executor = (QwiExecutor *)handle;
-    return QWI_OK;
-}
-
-void qwi_executor_release(QwiExecutor *executor)
-{
-    qwi__error_reset("qwi_executor_release");
-    qwi__release_handle(executor, QWI_HANDLE_EXECUTOR);
-}
-
-QwiStatus qwi_executor_set_prefetch(QwiExecutor *executor, int enabled)
-{
-    QwiExecutorObj *resolved;
-    qwi__error_reset("qwi_executor_set_prefetch");
-    resolved = (QwiExecutorObj *)qwi__resolve_handle(executor, QWI_HANDLE_EXECUTOR);
-    if (resolved == NULL) {
-        return qwi__last_status();
-    }
-    qwi__sync_lock(resolved->context);
-    resolved->prefetch_enabled = enabled != 0 ? 1u : 0u;
-    if (resolved->prefetch_enabled == 0u) {
-        qwi_executor_cancel_queued_prefetch_locked(resolved);
-        qwi__sync_broadcast(resolved->context);
-    }
-    qwi__sync_unlock(resolved->context);
-    return QWI_OK;
-}
-
-QwiStatus qwi_executor_drain(QwiExecutor *executor, uint32_t timeout_ms)
-{
-    QwiExecutorObj *resolved;
-    int drained;
-    uint64_t start;
-    qwi__error_reset("qwi_executor_drain");
-    resolved = (QwiExecutorObj *)qwi__resolve_handle(executor, QWI_HANDLE_EXECUTOR);
-    if (resolved == NULL) {
-        return qwi__last_status();
-    }
-    qwi__sync_lock(resolved->context);
-    start = qwi_now_ms();
-    for (;;) {
-        if (resolved->live_jobs == 0u) {
-            drained = 1;
-            break;
-        }
-        if (timeout_ms == 0u) {
-            drained = 0;
-            break;
-        }
-        if (timeout_ms == QWI_WAIT_INFINITE) {
-            (void)qwi__sync_wait_ms(resolved->context, QWI_WAIT_INFINITE);
-        } else {
-            uint64_t elapsed = qwi_now_ms() - start;
-            if (elapsed >= (uint64_t)timeout_ms) {
-                drained = 0;
-                break;
-            }
-            if (!qwi__sync_wait_ms(resolved->context,
-                                   (uint32_t)((uint64_t)timeout_ms - elapsed))) {
-                drained = 0;
-                break;
-            }
-        }
-    }
-    qwi__sync_unlock(resolved->context);
-    if (!drained) {
-        return qwi__fail(QWI_E_TIMEOUT, QWI_ERROR_STATE, "executor.timeout",
-                         "the executor did not drain within the timeout");
-    }
-    return QWI_OK;
-}
-
-QwiStatus qwi_executor_submit(QwiExecutor *executor, QwiView *view,
-                              const QwiViewRequest *request, QwiJob **out_job)
-{
-    QwiExecutorObj *resolved_executor;
-    QwiViewObj *resolved_view;
-    QwiViewPlan plan;
-    QwiJobObj *job;
-    QwiHandle *handle;
-    QwiStatus status;
-    uint32_t flags;
-    int prefetch;
-    uint64_t generation;
-    uint32_t cap;
-
-    qwi__error_reset("qwi_executor_submit");
-    if (out_job != NULL) {
-        *out_job = NULL;
-    }
-    if (executor == NULL || view == NULL || request == NULL || out_job == NULL) {
-        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "argument.null",
-                         "qwi_executor_submit requires executor, view, request and out_job");
-    }
-    resolved_executor = (QwiExecutorObj *)qwi__resolve_handle(executor, QWI_HANDLE_EXECUTOR);
-    if (resolved_executor == NULL) {
-        return qwi__last_status();
-    }
-    resolved_view = (QwiViewObj *)qwi__resolve_handle(view, QWI_HANDLE_VIEW);
-    if (resolved_view == NULL) {
-        return qwi__last_status();
-    }
-    if (qwi__context_is_shutdown(resolved_view->context)) {
-        return qwi__fail_context_closed();
-    }
-    flags = request->flags;
-    if ((flags & ~(uint32_t)QWI_VIEW_REQUEST_PREFETCH) != 0u) {
-        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "argument.enum",
-                         "unknown QwiViewRequest flags %u", (unsigned)flags);
-    }
-    prefetch = (flags & (uint32_t)QWI_VIEW_REQUEST_PREFETCH) != 0;
-    if (prefetch && resolved_executor->prefetch_enabled == 0u) {
-        return qwi__fail(QWI_E_UNSUPPORTED, QWI_ERROR_UNSUPPORTED, "view.prefetch_disabled",
-                         "this executor has prefetch disabled");
-    }
-    status = qwi__view_plan(resolved_view, request, &plan);
-    if (status != QWI_OK) {
-        return status;
-    }
-
-    qwi__sync_lock(resolved_view->context);
-    if (resolved_view->context->shutdown != 0u) {
-        qwi__sync_unlock(resolved_view->context);
-        return qwi__fail_context_closed();
-    }
-    cap = qwi_executor_live_cap(resolved_view->context, resolved_executor);
-    if (resolved_executor->live_jobs >= cap || resolved_executor->queued_count >=
-                                                   resolved_executor->queue_depth) {
-        qwi__sync_unlock(resolved_view->context);
-        return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "budget.live_jobs",
-                         "the executor live-jobs cap (%u) or queue depth (%u) is reached",
-                         (unsigned)cap, (unsigned)resolved_executor->queue_depth);
-    }
-    if (prefetch) {
-        generation = qwi__atomic_load64(&resolved_view->generation);
-    } else {
-        generation = qwi__atomic_inc64(&resolved_view->generation);
-        qwi_executor_cancel_queued_prefetch_locked(resolved_executor);
-        qwi__sync_broadcast(resolved_view->context);
-    }
-    job = (QwiJobObj *)calloc(1u, sizeof(*job));
-    if (job == NULL) {
-        qwi__sync_unlock(resolved_view->context);
-        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                         "out of memory allocating a job");
-    }
-    job->context = resolved_view->context;
-    job->executor = resolved_executor;
-    job->view = resolved_view;
-    job->request = *request;
-    job->plan = plan;
-    job->generation = generation;
-    job->prefetch = prefetch ? 1u : 0u;
-    job->state = (uint32_t)QWI_JOB_QUEUED;
-    job->refs = 1u;
-    __atomic_add_fetch(&resolved_view->refs, 1u, __ATOMIC_SEQ_CST); /* job ref */
-    handle = qwi__handle_new(job->context, QWI_HANDLE_JOB, job);
-    if (handle == NULL) {
-        status = qwi__last_status();
-        qwi__view_unref(resolved_view);
-        free(job);
-        qwi__sync_unlock(resolved_view->context);
-        return status;
-    }
-    qwi__acct_add(job->context, QWI_ACCT_JOB, (uint64_t)sizeof(*job));
-    job->jprev = NULL;
-    job->jnext = resolved_executor->jobs;
-    if (resolved_executor->jobs != NULL) {
-        resolved_executor->jobs->jprev = job;
-    }
-    resolved_executor->jobs = job;
-    job->refs++; /* queue/worker reference */
-    resolved_executor->live_jobs++;
-    resolved_executor->queued_count++;
-    if (prefetch) {
-        qwi_executor_queue_append(&resolved_executor->pref_head, job);
-    } else {
-        qwi_executor_queue_append(&resolved_executor->queue_head, job);
-    }
-    qwi__sync_broadcast(job->context);
-    qwi__sync_unlock(job->context);
-    *out_job = (QwiJob *)handle;
-    return QWI_OK;
-}
-
-QwiStatus qwi_job_poll(const QwiJob *job, QwiJobState *out_state)
-{
-    QwiJobObj *resolved;
-    qwi__error_reset("qwi_job_poll");
-    resolved = (QwiJobObj *)qwi__resolve_handle(job, QWI_HANDLE_JOB);
-    if (resolved == NULL) {
-        return qwi__last_status();
-    }
-    qwi__sync_lock(resolved->context);
-    if (out_state != NULL) {
-        *out_state = (QwiJobState)resolved->state;
-    }
-    qwi__sync_unlock(resolved->context);
-    return QWI_OK;
-}
-
-static int qwi_job_is_terminal(uint32_t state)
-{
-    return state == (uint32_t)QWI_JOB_SUCCEEDED || state == (uint32_t)QWI_JOB_FAILED ||
-           state == (uint32_t)QWI_JOB_CANCELLED;
-}
-
-QwiStatus qwi_job_wait(QwiJob *job, uint32_t timeout_ms, QwiJobState *out_state)
-{
-    QwiJobObj *resolved;
-    uint64_t start;
-    int finished = 0;
-
-    qwi__error_reset("qwi_job_wait");
-    resolved = (QwiJobObj *)qwi__resolve_handle(job, QWI_HANDLE_JOB);
-    if (resolved == NULL) {
-        return qwi__last_status();
-    }
-    qwi__sync_lock(resolved->context);
-    start = qwi_now_ms();
-    for (;;) {
-        if (qwi_job_is_terminal(resolved->state)) {
-            finished = 1;
-            break;
-        }
-        if (timeout_ms == 0u) {
-            break;
-        }
-        if (timeout_ms == QWI_WAIT_INFINITE) {
-            (void)qwi__sync_wait_ms(resolved->context, QWI_WAIT_INFINITE);
-        } else {
-            uint64_t elapsed = qwi_now_ms() - start;
-            if (elapsed >= (uint64_t)timeout_ms) {
-                break;
-            }
-            if (!qwi__sync_wait_ms(resolved->context,
-                                   (uint32_t)((uint64_t)timeout_ms - elapsed))) {
-                break;
-            }
-        }
-    }
-    if (out_state != NULL) {
-        *out_state = (QwiJobState)resolved->state;
-    }
-    qwi__sync_unlock(resolved->context);
-    if (!finished) {
-        return qwi__fail(QWI_E_TIMEOUT, QWI_ERROR_STATE, "job.timeout",
-                         "the job did not finish within the timeout");
-    }
-    return QWI_OK;
-}
-
-QwiStatus qwi_job_cancel(QwiJob *job)
-{
-    QwiJobObj *resolved;
-    qwi__error_reset("qwi_job_cancel");
-    resolved = (QwiJobObj *)qwi__resolve_handle(job, QWI_HANDLE_JOB);
-    if (resolved == NULL) {
-        return qwi__last_status();
-    }
-    qwi__sync_lock(resolved->context);
-    if (qwi_job_is_terminal(resolved->state)) {
-        qwi__sync_unlock(resolved->context);
-        return QWI_OK;
-    }
-    if (resolved->state == (uint32_t)QWI_JOB_QUEUED) {
-        QwiExecutorObj *executor = resolved->executor;
-        qwi_job_cancel_queued_locked(executor, resolved);
-        qwi__sync_broadcast(resolved->context);
-        qwi__sync_unlock(resolved->context);
-        return QWI_OK;
-    }
-    __atomic_store_n(&resolved->cancel_requested, 1, __ATOMIC_SEQ_CST);
-    qwi__sync_unlock(resolved->context);
-    return QWI_OK;
-}
-
-void qwi_job_release(QwiJob *job)
-{
-    qwi__error_reset("qwi_job_release");
-    qwi__release_handle(job, QWI_HANDLE_JOB);
-}
-
-QwiStatus qwi_job_result(QwiJob *job, QwiBuffer **out_buffer, QwiViewResult *out_result)
-{
-    QwiJobObj *resolved;
-    uint64_t generation_now;
-    uint8_t *copy;
-    size_t bytes;
-    QwiViewResult info;
-
-    qwi__error_reset("qwi_job_result");
-    if (out_buffer == NULL) {
-        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "argument.null",
-                         "qwi_job_result requires a non-NULL out_buffer");
-    }
-    *out_buffer = NULL;
-    if (out_result != NULL) {
-        if (out_result->struct_size != (uint32_t)sizeof(*out_result)) {
-            memset(out_result, 0, sizeof(*out_result));
-            return qwi__fail(QWI_E_ABI, QWI_ERROR_INCOMPATIBLE_LIBRARY, "browse.struct_size",
-                             "QwiViewResult struct_size is %u, library expects %u",
-                             (unsigned)out_result->struct_size, (unsigned)sizeof(*out_result));
-        }
-        if (out_result->version != (uint32_t)QWI_BROWSE_API_VERSION) {
-            memset(out_result, 0, sizeof(*out_result));
-            return qwi__fail(QWI_E_ABI, QWI_ERROR_INCOMPATIBLE_LIBRARY, "browse.version",
-                             "QwiViewResult version is %u, library expects %u",
-                             (unsigned)out_result->version, (unsigned)QWI_BROWSE_API_VERSION);
-        }
-    }
-    resolved = (QwiJobObj *)qwi__resolve_handle(job, QWI_HANDLE_JOB);
-    if (resolved == NULL) {
-        if (out_result != NULL) {
-            memset(out_result, 0, sizeof(*out_result));
-        }
-        return qwi__last_status();
-    }
-    qwi__sync_lock(resolved->context);
-    if (!qwi_job_is_terminal(resolved->state)) {
-        qwi__sync_unlock(resolved->context);
-        if (out_result != NULL) {
-            memset(out_result, 0, sizeof(*out_result));
-        }
-        return qwi__fail(QWI_E_STATE, QWI_ERROR_STATE, "job.not_ready",
-                         "the job is still queued or running");
-    }
-    if (resolved->state == (uint32_t)QWI_JOB_CANCELLED) {
-        qwi__sync_unlock(resolved->context);
-        if (out_result != NULL) {
-            memset(out_result, 0, sizeof(*out_result));
-        }
-        return qwi__fail(QWI_E_CANCELLED, QWI_ERROR_CANCELLED, "job.cancelled",
-                         "the job was cancelled");
-    }
-    if (resolved->state == (uint32_t)QWI_JOB_FAILED) {
-        QwiStatus failed = resolved->error_status != QWI_OK ? resolved->error_status
-                                                             : resolved->status;
-        QwiErrorCategory category = resolved->error_category;
-        char detail[QWI_ERROR_DETAIL_MAX];
-        char message[QWI_ERROR_MESSAGE_MAX];
-        detail[0] = '\0';
-        message[0] = '\0';
-        strncpy(detail, resolved->error_detail, sizeof(detail) - 1u);
-        detail[sizeof(detail) - 1u] = '\0';
-        strncpy(message, resolved->error_message, sizeof(message) - 1u);
-        message[sizeof(message) - 1u] = '\0';
-        qwi__sync_unlock(resolved->context);
-        if (out_result != NULL) {
-            memset(out_result, 0, sizeof(*out_result));
-        }
-        return qwi__fail(failed, category, detail[0] != '\0' ? detail : "job.failed", "%s",
-                         message[0] != '\0' ? message : "the job failed");
-    }
-    /* SUCCEEDED: generation check */
-    generation_now = qwi__atomic_load64(&resolved->view->generation);
-    if (resolved->generation != generation_now) {
-        qwi__sync_unlock(resolved->context);
-        if (out_result != NULL) {
-            memset(out_result, 0, sizeof(*out_result));
-        }
-        return qwi__fail(QWI_E_STALE, QWI_ERROR_STATE, "job.stale",
-                         "the job result was superseded by a newer request on this view");
-    }
-    info = resolved->result_info;
-    bytes = (size_t)info.output_bytes;
-    copy = (uint8_t *)malloc(bytes != 0u ? bytes : 1u);
-    if (copy == NULL) {
-        qwi__sync_unlock(resolved->context);
-        if (out_result != NULL) {
-            memset(out_result, 0, sizeof(*out_result));
-        }
-        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                         "out of memory copying the job result");
-    }
-    {
-        size_t got_bytes = 0u;
-        const uint8_t *data = qwi_buffer_data(resolved->result_buffer, &got_bytes);
-        if (data != NULL && got_bytes < bytes) {
-            data = NULL;
-        }
-        if (data == NULL) {
-            free(copy);
-            qwi__sync_unlock(resolved->context);
-            if (out_result != NULL) {
-                memset(out_result, 0, sizeof(*out_result));
-            }
-            return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
-                             "the job result buffer is missing");
-        }
-        memcpy(copy, data, bytes);
-    }
-    qwi__sync_unlock(resolved->context);
-
-    {
-        QwiBuffer *buffer = qwi__buffer_new(resolved->context, copy, bytes,
-                                            (uint32_t)QWI_BUFFER_RGBA8, info.width, info.height,
-                                            free, copy);
-        if (buffer == NULL) {
-            if (out_result != NULL) {
-                memset(out_result, 0, sizeof(*out_result));
-            }
-            return qwi__last_status();
-        }
-        qwi__acct_counter(resolved->context, QWI_ACCT_CTR_COPY, 1u);
-        *out_buffer = buffer;
-    }
-    if (out_result != NULL) {
-        memset(out_result, 0, sizeof(*out_result));
-        *out_result = info;
-        out_result->struct_size = (uint32_t)sizeof(*out_result);
-        out_result->version = (uint32_t)QWI_BROWSE_API_VERSION;
-    }
-    return QWI_OK;
-}
-
-QwiStatus qwi_context_accounting(const QwiContext *context, QwiAccounting *out_accounting)
-{
-    QwiContext *mutable_context = (QwiContext *)(uintptr_t)context;
-
-    qwi__error_reset("qwi_context_accounting");
-    if (out_accounting == NULL) {
-        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "argument.null",
-                         "qwi_context_accounting requires a non-NULL QwiAccounting");
-    }
-    if (out_accounting->struct_size != (uint32_t)sizeof(*out_accounting)) {
-        memset(out_accounting, 0, sizeof(*out_accounting));
-        return qwi__fail(QWI_E_ABI, QWI_ERROR_INCOMPATIBLE_LIBRARY, "browse.struct_size",
-                         "QwiAccounting struct_size is %u, library expects %u",
-                         (unsigned)out_accounting->struct_size, (unsigned)sizeof(*out_accounting));
-    }
-    if (out_accounting->version != (uint32_t)QWI_BROWSE_API_VERSION) {
-        memset(out_accounting, 0, sizeof(*out_accounting));
-        return qwi__fail(QWI_E_ABI, QWI_ERROR_INCOMPATIBLE_LIBRARY, "browse.version",
-                         "QwiAccounting version is %u, library expects %u",
-                         (unsigned)out_accounting->version, (unsigned)QWI_BROWSE_API_VERSION);
-    }
-    if (context == NULL) {
-        memset(out_accounting, 0, sizeof(*out_accounting));
-        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "argument.null",
-                         "qwi_context_accounting requires a context");
-    }
-    qwi__sync_lock(mutable_context);
-    memset(out_accounting, 0, sizeof(*out_accounting));
-    out_accounting->struct_size = (uint32_t)sizeof(*out_accounting);
-    out_accounting->version = (uint32_t)QWI_BROWSE_API_VERSION;
-    out_accounting->flags = (uint32_t)QWI_ACCOUNTING_FLAG_SCRATCH_UNKNOWN;
-    out_accounting->source_live = context->acct_live[QWI_ACCT_SOURCE];
-    out_accounting->source_peak = context->acct_peak[QWI_ACCT_SOURCE];
-    out_accounting->decoded_live = context->acct_live[QWI_ACCT_DECODED];
-    out_accounting->decoded_peak = context->acct_peak[QWI_ACCT_DECODED];
-    out_accounting->working_live = context->acct_live[QWI_ACCT_WORKING];
-    out_accounting->working_peak = context->acct_peak[QWI_ACCT_WORKING];
-    out_accounting->cache_live = context->acct_live[QWI_ACCT_CACHE];
-    out_accounting->cache_peak = context->acct_peak[QWI_ACCT_CACHE];
-    out_accounting->output_live = context->acct_live[QWI_ACCT_OUTPUT];
-    out_accounting->output_peak = context->acct_peak[QWI_ACCT_OUTPUT];
-    out_accounting->job_metadata_live = context->acct_live[QWI_ACCT_JOB];
-    out_accounting->job_metadata_peak = context->acct_peak[QWI_ACCT_JOB];
-    out_accounting->cache_hits = context->acct_cache_hits;
-    out_accounting->cache_misses = context->acct_cache_misses;
-    out_accounting->cache_evictions = context->acct_cache_evictions;
-    out_accounting->decode_calls = context->acct_decode_calls;
-    out_accounting->copy_calls = context->acct_copy_calls;
-    out_accounting->scratch_peak_bytes = UINT64_MAX;
-    qwi__sync_unlock(mutable_context);
-    return QWI_OK;
-}
+#include "qwi_async_worker.inc"

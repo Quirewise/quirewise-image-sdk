@@ -835,6 +835,212 @@ final class QwiBudget extends Struct {
 }
 
 // ---------------------------------------------------------------------------
+// M7 streaming-view structures (qwi_browse.h).  Not part of the seven-struct
+// qwi_browse_abi_check gate: Dart-size-gated in _requireStreaming() and
+// header-validated per call.
+// ---------------------------------------------------------------------------
+
+/// QwiViewPath (80 bytes): decode path a view request would take, reported by
+/// qwi_view_path without allocating pixels.  [path] is 1 full decode then
+/// crop, 2 random native region, 3 sequential scan retaining only the target;
+/// [fallback] is 0 when the path is available, otherwise a reason code.
+final class QwiViewPath extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int version;
+
+  @Uint32()
+  external int path;
+
+  @Uint32()
+  external int fallback;
+
+  @Uint32()
+  external int nativeRegion;
+
+  @Uint32()
+  external int reserved0;
+
+  @Uint64()
+  external int workingBytes;
+
+  @Uint64()
+  external int outputBytes;
+
+  @Uint64()
+  external int scanRows;
+
+  @Uint64()
+  external int reserved64a;
+
+  @Uint64()
+  external int reserved64b;
+
+  @Uint64()
+  external int reserved64c;
+
+  @Uint64()
+  external int reserved64d;
+}
+
+/// QwiMemoryBudget (24 bytes): total simultaneously-live native-byte budget.
+/// Zero selects the native default (256 MiB); a non-zero value tightens it.
+final class QwiMemoryBudget extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int version;
+
+  @Uint64()
+  external int maxTotalBytes;
+
+  @Uint32()
+  external int reserved0;
+
+  @Uint32()
+  external int reserved1;
+}
+
+/// QwiMemoryUsage (192 bytes): total session budget, live/peak admitted bytes,
+/// live/peak in-flight reservations, the per-category live/peak bytes and the
+/// codec scratch high-water mark.  The first 72 bytes are the original M7
+/// prefix (also accepted as a legacy struct_size by the native library); the
+/// appended per-category fields are read by the extended accessors.
+final class QwiMemoryUsage extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int version;
+
+  @Uint32()
+  external int flags;
+
+  @Uint32()
+  external int reserved0;
+
+  @Uint64()
+  external int budgetBytes;
+
+  @Uint64()
+  external int totalLive;
+
+  @Uint64()
+  external int totalPeak;
+
+  @Uint64()
+  external int reservedLive;
+
+  @Uint64()
+  external int reservedPeak;
+
+  @Uint64()
+  external int reserved64a;
+
+  @Uint64()
+  external int reserved64b;
+
+  @Uint64()
+  external int sourceLive;
+
+  @Uint64()
+  external int decodedLive;
+
+  @Uint64()
+  external int workingLive;
+
+  @Uint64()
+  external int cacheLive;
+
+  @Uint64()
+  external int outputLive;
+
+  @Uint64()
+  external int jobLive;
+
+  @Uint64()
+  external int sourcePeak;
+
+  @Uint64()
+  external int decodedPeak;
+
+  @Uint64()
+  external int workingPeak;
+
+  @Uint64()
+  external int cachePeak;
+
+  @Uint64()
+  external int outputPeak;
+
+  @Uint64()
+  external int jobPeak;
+
+  @Uint64()
+  external int scratchPeakBytes;
+
+  @Uint64()
+  external int reservedA;
+
+  @Uint64()
+  external int reservedB;
+}
+
+/// QwiReaderStats (104 bytes): handle-local positional-reader counters
+/// reported by qwi_source_reader_stats.  min_offset is UINT64_MAX when no
+/// read happened; use [ImageReaderStats.minOffset] (-1 in that case) instead
+/// of this raw field.
+final class QwiReaderStats extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int version;
+
+  @Uint32()
+  external int flags;
+
+  @Uint32()
+  external int reserved0;
+
+  @Uint64()
+  external int calls;
+
+  @Uint64()
+  external int bytesRequested;
+
+  @Uint64()
+  external int bytesRead;
+
+  @Uint64()
+  external int maxRequest;
+
+  @Uint64()
+  external int minOffset;
+
+  @Uint64()
+  external int maxEnd;
+
+  @Uint64()
+  external int shortReads;
+
+  @Uint64()
+  external int reservedA;
+
+  @Uint64()
+  external int reservedB;
+
+  @Uint64()
+  external int reservedC;
+
+  @Uint64()
+  external int reservedD;
+}
+
+// ---------------------------------------------------------------------------
 // M6-3 async/cache/accounting structures (qwi_browse.h).  Not part of the
 // seven-structure qwi_browse_abi_check gate: Dart-size-gated in _requireAsync()
 // and header-validated per call.
@@ -1261,6 +1467,29 @@ typedef _ViewEstimateD = int Function(
 typedef _ContextSetBudgetC = Int32 Function(Pointer<QwiContext>, Pointer<QwiBudget>);
 typedef _ContextSetBudgetD = int Function(Pointer<QwiContext>, Pointer<QwiBudget>);
 
+// M7 streaming views (qwi_browse.h): appended after the M6 view gate; resolved
+// lazily on first use so an M6 library still works for everything else.
+typedef _ViewPathC = Int32 Function(
+    Pointer<QwiView>, Pointer<QwiViewRequest>, Pointer<QwiViewPath>);
+typedef _ViewPathD = int Function(
+    Pointer<QwiView>, Pointer<QwiViewRequest>, Pointer<QwiViewPath>);
+typedef _ContextSetMemoryBudgetC = Int32 Function(
+    Pointer<QwiContext>, Pointer<QwiMemoryBudget>);
+typedef _ContextSetMemoryBudgetD = int Function(
+    Pointer<QwiContext>, Pointer<QwiMemoryBudget>);
+typedef _ContextMemoryUsageC = Int32 Function(
+    Pointer<QwiContext>, Pointer<QwiMemoryUsage>);
+typedef _ContextMemoryUsageD = int Function(
+    Pointer<QwiContext>, Pointer<QwiMemoryUsage>);
+typedef _SourceOpenPathC = Int32 Function(Pointer<QwiContext>, Pointer<Utf8>,
+    Pointer<QwiSourceOptions>, Pointer<Pointer<QwiSource>>);
+typedef _SourceOpenPathD = int Function(Pointer<QwiContext>, Pointer<Utf8>,
+    Pointer<QwiSourceOptions>, Pointer<Pointer<QwiSource>>);
+typedef _SourceReaderStatsC = Int32 Function(
+    Pointer<QwiSource>, Pointer<QwiReaderStats>, Int32);
+typedef _SourceReaderStatsD = int Function(
+    Pointer<QwiSource>, Pointer<QwiReaderStats>, int);
+
 // M6-3 async job / cache / accounting API (qwi_browse.h): appended symbols,
 // resolved lazily after the view gate so an M6-1/M6-2 library keeps working.
 typedef _ExecutorCreateC = Int32 Function(Pointer<QwiContext>, Pointer<QwiExecutorOptions>,
@@ -1537,6 +1766,22 @@ class QuirewiseNativeLibrary {
   late final _ViewRenderD _viewRenderFn;
   late final _ViewEstimateD _viewEstimateFn;
   late final _ContextSetBudgetD _contextSetBudgetFn;
+
+  // M7 streaming views: appended symbols, resolved lazily after the view gate.
+  // An M6 library still serves every pre-M7 call.
+  bool _streamingResolved = false;
+  bool _streamingAvailable = false;
+  String _streamingUnavailableReason = '';
+  late final _ViewPathD _viewPathFn;
+  late final _ContextSetMemoryBudgetD _contextSetMemoryBudgetFn;
+  late final _ContextMemoryUsageD _contextMemoryUsageFn;
+
+  // M7 native path source (qwi_source_open_path) and its reader counters.
+  bool _pathSourceResolved = false;
+  bool _pathSourceAvailable = false;
+  String _pathSourceUnavailableReason = '';
+  late final _SourceOpenPathD _sourceOpenPathFn;
+  late final _SourceReaderStatsD _sourceReaderStatsFn;
 
   // M6-3 async/cache/accounting: appended symbols, resolved lazily after the
   // view gate.  An M6-2 library still serves every probe/source/view call.
@@ -3024,7 +3269,10 @@ class QuirewiseNativeLibrary {
   /// Creates a read-only view over [source].  The view keeps the immutable
   /// source content alive, so releasing the source does not invalidate it.
   Pointer<QwiView> viewCreate(Pointer<QwiSource> source,
-      {required int orientation, Pointer<QwiCache>? cache, int revision = 0}) {
+      {required int orientation,
+      Pointer<QwiCache>? cache,
+      int revision = 0,
+      int flags = 0}) {
     _requireView();
     final Pointer<QwiContext> context = _requireContext();
     final Pointer<QwiViewOptions> options = calloc<QwiViewOptions>();
@@ -3035,7 +3283,7 @@ class QuirewiseNativeLibrary {
         ..version = qwiBrowseApiVersion
         ..orientation = orientation
         ..colourPolicy = qwiColourCodecRgba8
-        ..flags = 0
+        ..flags = flags
         ..reserved0 = 0
         ..cache = cache ?? nullptr
         ..revision = revision;
@@ -3212,6 +3460,302 @@ class QuirewiseNativeLibrary {
       }
     } finally {
       calloc.free(b);
+    }
+  }
+
+  // -- M7 streaming views / total session budget ---------------------------
+
+  /// Lazily resolves the appended M7 streaming-view symbols and checks the
+  /// Dart-side sizes of the three new value structures.  A library with the
+  /// M6 surface but without the M7 symbols keeps every pre-M7 call working;
+  /// only view-path / memory-budget calls fail with [ImageFailure.unsupported]
+  /// and detail `capability.missing`.
+  void _requireStreaming() {
+    _requireView();
+    if (_streamingResolved) {
+      if (_streamingAvailable) {
+        return;
+      }
+      throw ImageSdkError(
+        code: ImageFailure.unsupported,
+        operation: 'streaming',
+        message: 'This library does not provide the M7 streaming-view API: '
+            '${_streamingUnavailableReason.isEmpty ? 'appended symbols are missing' : _streamingUnavailableReason}',
+        detail: 'capability.missing',
+        status: qwiEUnsupported,
+        statusName: 'unsupported',
+      );
+    }
+    _streamingResolved = true;
+    final List<int> actualSizes = <int>[
+      sizeOf<QwiViewPath>(),
+      sizeOf<QwiMemoryBudget>(),
+      sizeOf<QwiMemoryUsage>(),
+    ];
+    const List<int> expectedSizes = <int>[80, 24, 192];
+    for (int i = 0; i < expectedSizes.length; i++) {
+      if (actualSizes[i] != expectedSizes[i]) {
+        _streamingUnavailableReason = 'Dart FFI streaming structure layout mismatch';
+        throw QuirewiseIncompatibleLibraryException(
+          path: libraryPath,
+          reportedAbi: abiVersion,
+          expectedAbi: qwiAbiVersion,
+          reason: 'Dart FFI streaming structure sizes are $actualSizes; expected '
+              '$expectedSizes (64-bit ABI 1 M7 structures)',
+        );
+      }
+    }
+    try {
+      _viewPathFn =
+          _library.lookupFunction<_ViewPathC, _ViewPathD>('qwi_view_path');
+      _contextSetMemoryBudgetFn = _library.lookupFunction<
+          _ContextSetMemoryBudgetC,
+          _ContextSetMemoryBudgetD>('qwi_context_set_memory_budget');
+      _contextMemoryUsageFn = _library.lookupFunction<
+          _ContextMemoryUsageC,
+          _ContextMemoryUsageD>('qwi_context_memory_usage');
+    } on ArgumentError catch (error) {
+      _streamingUnavailableReason = 'missing appended M7 symbol: $error';
+      throw ImageSdkError(
+        code: ImageFailure.unsupported,
+        operation: 'streaming',
+        message: 'This library does not provide the complete M7 streaming-view '
+            'API (missing appended symbol: $error)',
+        detail: 'capability.missing',
+        status: qwiEUnsupported,
+        statusName: 'unsupported',
+      );
+    }
+    _streamingAvailable = true;
+  }
+
+  /// Reports the decode path a render of [request] would take without
+  /// decoding or allocating pixels (`qwi_view_path`, M7).  Unlike
+  /// [viewEstimate] this is a planning query only: it never renders and does
+  /// not perform the budget pre-check of a render.
+  ImageViewPath viewPath(Pointer<QwiView> view, ImageViewRequest request) {
+    _requireStreaming();
+    final Pointer<QwiViewRequest> nativeRequest = calloc<QwiViewRequest>();
+    final Pointer<QwiViewPath> out = calloc<QwiViewPath>();
+    try {
+      _fillViewRequest(nativeRequest, request);
+      out.ref
+        ..structSize = sizeOf<QwiViewPath>()
+        ..version = qwiBrowseApiVersion;
+      final int status = _viewPathFn(view, nativeRequest, out);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final QwiViewPath p = out.ref;
+      return ImageViewPath(
+        path: p.path,
+        fallback: p.fallback,
+        nativeRegion: p.nativeRegion,
+        workingBytes: p.workingBytes,
+        outputBytes: p.outputBytes,
+        scanRows: p.scanRows,
+      );
+    } finally {
+      calloc.free(nativeRequest);
+      calloc.free(out);
+    }
+  }
+
+  /// Sets the total simultaneously-live native-byte budget of this context
+  /// (`qwi_context_set_memory_budget`, M7).  0 selects the native default
+  /// (256 MiB); a non-zero value tightens it, for example 128 MiB for the
+  /// 324 MB PNG replay.  Values above the native hard ceiling are rejected by
+  /// the library before anything changes.
+  void contextSetMemoryBudget(int maxTotalBytes) {
+    _requireStreaming();
+    if (maxTotalBytes < 0) {
+      throw ArgumentError.value(
+        maxTotalBytes,
+        'maxTotalBytes',
+        'must be non-negative (0 selects the native default)',
+      );
+    }
+    final Pointer<QwiMemoryBudget> b = calloc<QwiMemoryBudget>();
+    try {
+      b.ref
+        ..structSize = sizeOf<QwiMemoryBudget>()
+        ..version = qwiBrowseApiVersion
+        ..maxTotalBytes = maxTotalBytes
+        ..reserved0 = 0
+        ..reserved1 = 0;
+      final int status = _contextSetMemoryBudgetFn(_requireContext(), b);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+    } finally {
+      calloc.free(b);
+    }
+  }
+
+  /// Reports the context's total session budget, live/peak admitted bytes and
+  /// live/peak in-flight reservations (`qwi_context_memory_usage`, M7).
+  ImageMemoryUsage contextMemoryUsage() {
+    _requireStreaming();
+    final Pointer<QwiMemoryUsage> out = calloc<QwiMemoryUsage>();
+    try {
+      out.ref
+        ..structSize = sizeOf<QwiMemoryUsage>()
+        ..version = qwiBrowseApiVersion;
+      final int status = _contextMemoryUsageFn(_requireContext(), out);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final QwiMemoryUsage u = out.ref;
+      return ImageMemoryUsage(
+        flags: u.flags,
+        budgetBytes: u.budgetBytes,
+        totalLive: u.totalLive,
+        totalPeak: u.totalPeak,
+        reservedLive: u.reservedLive,
+        reservedPeak: u.reservedPeak,
+        sourceLive: u.sourceLive,
+        decodedLive: u.decodedLive,
+        workingLive: u.workingLive,
+        cacheLive: u.cacheLive,
+        outputLive: u.outputLive,
+        jobLive: u.jobLive,
+        sourcePeak: u.sourcePeak,
+        decodedPeak: u.decodedPeak,
+        workingPeak: u.workingPeak,
+        cachePeak: u.cachePeak,
+        outputPeak: u.outputPeak,
+        jobPeak: u.jobPeak,
+        scratchPeakBytes: u.scratchPeakBytes,
+      );
+    } finally {
+      calloc.free(out);
+    }
+  }
+
+  /// Lazily resolves the appended M7 native-path source symbols
+  /// (`qwi_source_open_path`, `qwi_source_reader_stats`) and checks the
+  /// Dart-side reader-stats structure size.  A library without them keeps
+  /// every pre-M7 call working; only path opens fail with
+  /// [ImageFailure.unsupported] / `capability.missing`.
+  void _requirePathSource() {
+    _requireBrowse();
+    if (_pathSourceResolved) {
+      if (_pathSourceAvailable) {
+        return;
+      }
+      throw ImageSdkError(
+        code: ImageFailure.unsupported,
+        operation: 'source.openPath',
+        message: 'This library does not provide the M7 native path source: '
+            '${_pathSourceUnavailableReason.isEmpty ? 'appended symbols are missing' : _pathSourceUnavailableReason}',
+        detail: 'capability.missing',
+        status: qwiEUnsupported,
+        statusName: 'unsupported',
+      );
+    }
+    _pathSourceResolved = true;
+    if (sizeOf<QwiReaderStats>() != 104) {
+      throw QuirewiseIncompatibleLibraryException(
+        path: libraryPath,
+        reportedAbi: abiVersion,
+        expectedAbi: qwiAbiVersion,
+        reason: 'Dart FFI QwiReaderStats size is ${sizeOf<QwiReaderStats>()}; '
+            'expected 104 (64-bit ABI 1 M7 reader stats)',
+      );
+    }
+    try {
+      _sourceOpenPathFn = _library
+          .lookupFunction<_SourceOpenPathC, _SourceOpenPathD>(
+              'qwi_source_open_path');
+      _sourceReaderStatsFn = _library
+          .lookupFunction<_SourceReaderStatsC, _SourceReaderStatsD>(
+              'qwi_source_reader_stats');
+    } on ArgumentError catch (error) {
+      _pathSourceUnavailableReason = 'missing appended M7 symbol: $error';
+      throw ImageSdkError(
+        code: ImageFailure.unsupported,
+        operation: 'source.openPath',
+        message: 'This library does not provide the M7 native path source '
+            '(missing appended symbol: $error)',
+        detail: 'capability.missing',
+        status: qwiEUnsupported,
+        statusName: 'unsupported',
+      );
+    }
+    _pathSourceAvailable = true;
+  }
+
+  /// Opens a read-only browse source from a UTF-8 file path
+  /// (`qwi_source_open_path`, M7).  The native library opens and reads the
+  /// file itself (Windows CreateFileW/OVERLAPPED, Linux pread), so the source
+  /// is safe to render from executor worker threads and never involves a Dart
+  /// callback.  A missing/unopenable path fails with [ImageFailure.notFound]
+  /// and detail `input.open_file`; an empty file with [ImageFailure.malformed]
+  /// / `input.empty`; a file above the browse source cap with
+  /// [ImageFailure.tooLarge] / `budget.source`.
+  Pointer<QwiSource> sourceOpenPath(String path) {
+    _requirePathSource();
+    final Pointer<QwiContext> context = _requireContext();
+    final Pointer<QwiSourceOptions> options = calloc<QwiSourceOptions>();
+    final Pointer<Pointer<QwiSource>> out = calloc<Pointer<QwiSource>>();
+    final Pointer<Utf8> nativePath = path.toNativeUtf8();
+    try {
+      // Same defaults as openInput/openInputReadAt: copy mode, OR do not
+      // borrow a native path source; options may be NULL per the native
+      // contract, so pass NULL and let the library apply QWI_SOURCE_OPTIONS_INIT.
+      final int status =
+          _sourceOpenPathFn(context, nativePath, nullptr, out);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final Pointer<QwiSource> source = out.value;
+      if (source.address == 0) {
+        throw ImageSdkError(
+          code: ImageFailure.internal,
+          operation: 'qwi_source_open_path',
+          message: 'native path source open reported success without '
+              'publishing a source',
+          detail: 'internal.state',
+          status: qwiEInternal,
+          statusName: 'internal',
+        );
+      }
+      return source;
+    } finally {
+      malloc.free(nativePath);
+      calloc.free(options);
+      calloc.free(out);
+    }
+  }
+
+  /// Handle-local positional-reader counters (`qwi_source_reader_stats`, M7).
+  /// With [reset] true the native counters are snapshotted and then cleared
+  /// (the source's requested/read byte counters are cleared too).
+  ImageReaderStats sourceReaderStats(Pointer<QwiSource> source,
+      {bool reset = false}) {
+    _requirePathSource();
+    final Pointer<QwiReaderStats> out = calloc<QwiReaderStats>();
+    try {
+      out.ref
+        ..structSize = sizeOf<QwiReaderStats>()
+        ..version = qwiBrowseApiVersion;
+      final int status = _sourceReaderStatsFn(source, out, reset ? 1 : 0);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final QwiReaderStats s = out.ref;
+      final bool none = s.minOffset == 0xffffffffffffffff;
+      return ImageReaderStats(
+        calls: s.calls,
+        requestedBytes: s.bytesRequested,
+        bytes: s.bytesRead,
+        maxRequest: s.maxRequest,
+        minOffset: none ? -1 : s.minOffset,
+        maxEnd: s.maxEnd,
+        shortReads: s.shortReads,
+      );
+    } finally {
+      calloc.free(out);
     }
   }
 

@@ -4,10 +4,10 @@
 
 | Thing | Version in this round | Notes |
 |---|---|---|
-| Product `quirewise-image-sdk` | 0.3.0 | M6 read-only browse (ABI still 1): 85 exports, 40 capability ids; internal; no publish |
+| Product `quirewise-image-sdk` | 0.4.0 | Streaming views, 91 exports, 45 capability IDs |
 | Native library `quirewise_image_sdk` | **ABI major 1** (`QWI_ABI_VERSION`) | independent of PDF SDK, Image, Pixel and IR ABIs |
-| Native release version | 0.3.0 (`qwi_version_string`, `QwiAbiInfo`) | release number distinct from ABI major; M2 0.1.0, M3 0.2.0 |
-| Dart package `quirewise_image` | 0.3.0, SDK `^3.11.0` | `ffi ^2.1.0`; tested with Dart 3.11.5 |
+| Native release version | 0.4.0 (`qwi_version_string`, `QwiAbiInfo`) | release number distinct from ABI major; M2 0.1.0, M3 0.2.0 |
+| Dart package `quirewise_image` | 0.4.0, SDK `^3.11.0` | `ffi ^2.1.0`; tested with Dart 3.11.5 |
 | QWIR image dialect | `org.quirewise.image` version 1 | `Canvas`, `Rgba8Image`, `Placement`; module `image` |
 | QWIR text / QWB binary | prototype 0.1 / 0.1 | produced by linked Quirewise IR 0.1.0; not frozen |
 | `Quirewise::Image` | 0.10.0 | must be built with `QUIREWISE_IMAGE_BUILD_IR_DIALECT=ON` |
@@ -167,7 +167,7 @@ expected `qwi_*` set.
 | Build | Library file | Notes |
 |---|---|---|
 | static (`-DQUIREWISE_IMAGE_SDK_BUILD_SHARED=OFF`, default) | `lib/libquirewise_image_sdk.a` (Linux); `lib/libquirewise_image_sdk.a` (MinGW) | default build; consumers resolve Quirewise dependencies through their CMake targets |
-| shared (`-DQUIREWISE_IMAGE_SDK_BUILD_SHARED=ON`) | Linux: `lib/libquirewise_image_sdk.so` → `.so.1` → `.so.0.3.0`; Windows x64 (MinGW gcc 15.2, verified M6-0): `quirewise_image_sdk.dll` + import library | `SOVERSION 1`, `VERSION 0.2.0`; `DT_RPATH` includes `$ORIGIN` and dependency library directories |
+| shared (`-DQUIREWISE_IMAGE_SDK_BUILD_SHARED=ON`) | Linux: `lib/libquirewise_image_sdk.so` → `.so.1` → `.so.0.4.0`; Windows x64 (MinGW gcc 15.2, verified M6-0): `quirewise_image_sdk.dll` + import library | `SOVERSION 1`, `VERSION 0.4.0`; `DT_RPATH` includes `$ORIGIN` and dependency library directories |
 
 Install prefix layout (both variants):
 
@@ -296,3 +296,48 @@ For ABI 1:
   context release with live handles to prove no leaks).
 * Calling a release function with a handle of a different kind is a harmless
   no-op; the handle remains usable through its own kind and release function.
+
+## 0.4.0 additions (ABI major 1)
+
+M7 adds **6 exported symbols** to the M6 set of 85 (91 total) and 5 capability
+ids (45 total).  No existing symbol, layout, status or semantic is removed or
+changed.  The new surface is appended to `qwi_browse.h`:
+
+| symbol | kind |
+|---|---|
+| `qwi_context_set_memory_budget` | unified session total budget (default 256 MiB, explicit tightening) |
+| `qwi_context_memory_usage` | usage snapshot: totals, reserved, 6 categories live/peak, scratch status |
+| `qwi_view_path` | non-allocating path/fallback/cost report for a view request |
+| `qwi_source_open_path` | native positional UTF-8 file source (thread-safe reads, owned handle) |
+| `qwi_source_open_file` | identical alias of `qwi_source_open_path` |
+| `qwi_source_reader_stats` | handle-local reader traffic facts with optional reset |
+
+New structures and compatibility:
+
+| structure | sizeof | notes |
+|---|---:|---|
+| `QwiReaderStats` | 104 | struct_size/version/flags/reserved0, 7 x u64 counters, reserved[4] |
+| `QwiMemoryBudget` | 24 | struct_size/version, max_total_bytes, reserved[2]; 0 = default 256 MiB |
+| `QwiMemoryUsage` | 192 | first 72 bytes are the original layout (struct_size/version/flags/reserved0, budget, total_live/peak, reserved_live/peak, reserved64[2]); appended: 6 live + 6 peak, scratch_peak_bytes, reserved[2].  A legacy caller passing struct_size == 72 is accepted and only that prefix is written. |
+| `QwiViewPath` | 80 | struct_size/version/path/fallback/native_region/reserved0, working/output/scan_rows, reserved64[4] |
+| `QwiViewResult` / `QwiViewCost` / `QwiBudget` / `QwiViewOptions` | unchanged (72/88/64/40) | `QwiViewOptions.flags` accepts the appended `QWI_VIEW_OPTION_NO_DEFAULT_CACHE (1u<<0)`; other bits still rejected; the 36-byte legacy layout is still accepted |
+
+ABI gates: `qwi_abi_check` and `qwi_browse_abi_check` are unchanged (their
+layouts do not include the M7 structures).  Each new entry validates its own
+`struct_size`/`version`/reserved words: wrong `struct_size` -> `QWI_E_ABI`
+`"browse.struct_size"` (or `"browse.version"`), nonzero reserved ->
+`QWI_E_INVALID_ARGUMENT` `"browse.reserved"`.  New error details:
+`"input.open_file"`, `"budget.source"`, `"budget.total"`, `"budget.<category>"`,
+`"view.cancelled"`, `"job.stale"` (existing), `"source.not_streamable"`.
+
+Exports: the Windows `.def` and Linux `.map` list all 91 symbols; the DLL/.so
+still exposes only `qwi_*`.  Static and shared SDK builds export the same
+symbols; the external C11 consumer is built against the installed package.
+
+Compatibility evidence (v0.3.0 baseline): an old consumer compiled against the
+v0.3.0 headers/import library runs unchanged against the new shared library
+(`qwi_abi_version == 1`, identity and `qwi_abi_check` accept, old views still
+render), while the old v0.3.0 library still refuses the 324 MB PNG under its
+old default limits.  The old consumer must not call M7-only symbols; new
+consumers against the old DLL get the loader's missing-symbol error or the
+normal status/ABI diagnostics — no fallback library is loaded.

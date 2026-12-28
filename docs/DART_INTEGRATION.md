@@ -29,7 +29,7 @@ final runtime = QuirewiseImageRuntime.load(
 );
 try {
   print(runtime.abiVersion);      // 1
-  print(runtime.versionString);   // e.g. 0.3.0
+  print(runtime.versionString);   // e.g. 0.4.0
   print(runtime.librarySha256);   // pin this value if you like
   print(runtime.capabilities);    // 40 ids; appended: probe.info, probe.locatable,
                                   // thumbnail, orientation.apply, format.capabilities,
@@ -307,7 +307,8 @@ viewport pixel (vx, vy):
     sx = floor(origin_x_q32 / 2^32) + vx
     sy = floor(origin_y_q32 / 2^32) + vy
     if 0 <= sx < sw and 0 <= sy < sh:
-        dx = min(dw - 1, floor((2*sx + 1) * den / (2*num)))     (likewise dy)
+        dx = min(dw - 1, floor((2*sx + 1) * dw / (2*sw)))
+        dy = min(dh - 1, floor((2*sy + 1) * dh / (2*sh)))
         pixel = display RGBA8 pixel (dx, dy)
     else:
         pixel = transparent black (0, 0, 0, 0)

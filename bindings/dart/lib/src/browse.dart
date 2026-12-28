@@ -549,3 +549,58 @@ final class ImageFormatCapabilities {
       'ImageFormatCapabilities(format: "$format", '
       'operations: $operations, limitations: $limitations)';
 }
+
+/// Handle-local positional-reader counters (`QwiReaderStats`, M7, reported by
+/// `qwi_source_reader_stats` through `ImageInput.readerStats` and
+/// `BrowseInput.readerStats`).
+///
+/// [calls] counts reader invocations, [requestedBytes] what the library asked
+/// for and [bytes] what was supplied; [maxRequest] is the largest single
+/// request and [minOffset]/[maxEnd] bound every read (with [minOffset] -1
+/// when no read happened).  The counters include the open-time header /
+/// directory reads and can be reset by passing `reset: true`.
+///
+/// A file opened through [QuirewiseBrowseSession.openInputFile] or
+/// [QuirewiseImageRuntime.openInputPath] is read by the native library; a
+/// byte-backed source has no positional reader and reports zero calls.
+final class ImageReaderStats {
+  const ImageReaderStats({
+    required this.calls,
+    required this.requestedBytes,
+    required this.bytes,
+    required this.maxRequest,
+    required this.minOffset,
+    required this.maxEnd,
+    required this.shortReads,
+  });
+
+  /// Number of positional reader invocations.
+  final int calls;
+
+  /// Bytes the library requested from the input.
+  final int requestedBytes;
+
+  /// Bytes the input supplied.
+  final int bytes;
+
+  /// Largest single request in bytes.
+  final int maxRequest;
+
+  /// Lowest requested offset, or -1 when [calls] is 0.
+  final int minOffset;
+
+  /// Highest `offset + supplied` reached, or 0 when [calls] is 0.
+  final int maxEnd;
+
+  /// Reads that supplied fewer bytes than requested.
+  final int shortReads;
+
+  /// True when no reader call was made.
+  bool get empty => calls == 0;
+
+  @override
+  String toString() =>
+      'ImageReaderStats(calls: $calls, requestedBytes: $requestedBytes, '
+      'bytes: $bytes, maxRequest: $maxRequest, range: $minOffset..$maxEnd, '
+      'shortReads: $shortReads)';
+}

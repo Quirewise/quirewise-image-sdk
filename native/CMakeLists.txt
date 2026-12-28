@@ -30,6 +30,42 @@ if(NOT TARGET Quirewise::ImageIr)
         "baseline Image install predating ImageIr is not sufficient.")
 endif()
 
+# M7: detect the Image streaming plan/session surface.  The SDK uses it when
+# the installed Image headers provide it (persistent per-view session with
+# index reuse, non-allocating plan for native/fallback decisions and per-call
+# cost) and otherwise keeps the earlier stateless streaming path.  This keeps
+# the SDK buildable against older Image installs while making the integration
+# automatic once the new Image package is installed.
+include(CheckCSourceCompiles)
+unset(QWI_HAVE_IMAGE_STREAM_PLAN CACHE)
+set(_qwi_save_required_includes "${CMAKE_REQUIRED_INCLUDES}")
+# try_compile cannot resolve the parent project's build-interface targets.
+foreach(_qwi_dependency Quirewise::Image Quirewise::Types)
+    if(TARGET ${_qwi_dependency})
+        get_target_property(_qwi_dirs ${_qwi_dependency} INTERFACE_INCLUDE_DIRECTORIES)
+        foreach(_qwi_dir IN LISTS _qwi_dirs)
+            if(_qwi_dir MATCHES "^[$]<BUILD_INTERFACE:(.*)>$")
+                list(APPEND CMAKE_REQUIRED_INCLUDES "${CMAKE_MATCH_1}")
+            elseif(IS_ABSOLUTE "${_qwi_dir}")
+                list(APPEND CMAKE_REQUIRED_INCLUDES "${_qwi_dir}")
+            endif()
+        endforeach()
+    endif()
+endforeach()
+check_c_source_compiles(
+    "#include <quirewise/image/pixels.h>
+     int main(void) {
+         QwImagePixelsStreamPlan plan;
+         QwImagePixelsStreamSession *session = 0;
+         (void)plan; (void)session;
+         return 0;
+     }"
+    QWI_HAVE_IMAGE_STREAM_PLAN)
+set(CMAKE_REQUIRED_INCLUDES "${_qwi_save_required_includes}")
+if(QWI_HAVE_IMAGE_STREAM_PLAN)
+    message(STATUS "Quirewise Image SDK: M7 stream plan/session surface detected")
+endif()
+
 set(QWI_SOURCES
     src/qwi_abi.c
     src/qwi_error.c
@@ -46,6 +82,9 @@ set(QWI_SOURCES
     src/qwi_ir.c)
 
 add_library(quirewise_image_sdk ${QWI_LIBRARY_TYPE} ${QWI_SOURCES})
+if(QWI_HAVE_IMAGE_STREAM_PLAN)
+    target_compile_definitions(quirewise_image_sdk PRIVATE QWI_HAVE_IMAGE_STREAM_PLAN=1)
+endif()
 add_library(Quirewise::ImageSdk ALIAS quirewise_image_sdk)
 set_target_properties(quirewise_image_sdk PROPERTIES
     EXPORT_NAME ImageSdk

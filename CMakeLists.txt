@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(QuirewiseImageSdk VERSION 0.3.0 LANGUAGES C CXX)
+project(QuirewiseImageSdk VERSION 0.4.0 LANGUAGES C CXX)
 
 # Quirewise Image SDK - standalone product repository.
 #

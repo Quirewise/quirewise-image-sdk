@@ -112,8 +112,10 @@ static void ref_tile(const uint8_t *raster, uint32_t dw, uint32_t dh,
             int64_t sx = x0 + (int64_t)ox;
             uint8_t *dst = out + ((size_t)oy * tile_w + ox) * 4u;
             if (sx >= 0 && (uint64_t)sx < sw && sy >= 0 && (uint64_t)sy < sh) {
-                uint64_t dx = ((uint64_t)(2 * sx + 1) * req->scale_den) / (2u * (uint64_t)req->scale_num);
-                uint64_t dy = ((uint64_t)(2 * sy + 1) * req->scale_den) / (2u * (uint64_t)req->scale_num);
+                /* Canonical v2 mapping: the rounded scaled dims are the
+                 * denominator (source = floor((2*scaled+1)*dim/(2*sw))). */
+                uint64_t dx = ((uint64_t)(2 * sx + 1) * (uint64_t)dw) / (2u * sw);
+                uint64_t dy = ((uint64_t)(2 * sy + 1) * (uint64_t)dh) / (2u * sh);
                 if (dx > dw - 1u) {
                     dx = dw - 1u;
                 }

@@ -78,7 +78,7 @@ static void test_view_argument_validation(void)
     CHECK_ERROR(qwi_view_create(context, source, &options, &view), QWI_E_INVALID_ARGUMENT,
                 QWI_ERROR_INVALID_ARGUMENT, "argument.enum");
     options = view_options_init();
-    options.flags = 1u;
+    options.flags = 2u; /* 1u is QWI_VIEW_OPTION_NO_DEFAULT_CACHE since M7 */
     CHECK_ERROR(qwi_view_create(context, source, &options, &view), QWI_E_INVALID_ARGUMENT,
                 QWI_ERROR_INVALID_ARGUMENT, "argument.enum");
     options = view_options_init();
@@ -625,14 +625,15 @@ static void test_extreme_scales(void)
     }
     free(out);
 
-    /* tiny rational: sw = sh = 1, every inside sample clamps to (8,6) */
+    /* tiny rational: sw = sh = 1, the single scaled sample maps to the
+     * rounded-scaled centre (4,3) under the canonical v2 mapping */
     req = base_request(4u, 3u);
     req.scale_num = 1u;
     req.scale_den = UINT32_MAX;
     out = render_whole(view, req, &res, &out_size);
     CHECK(res.width == 4u && res.height == 3u);
     if (out != NULL) {
-        CHECK(memcmp(out, raster + (9u * 7u - 1u) * 4u, 4u) == 0);
+        CHECK(memcmp(out, raster + (3u * 9u + 4u) * 4u, 4u) == 0);
         /* only sx = sy = 0 is inside sw = sh = 1 */
         for (i = 1u; i < 12u; ++i) {
             CHECK(out[(size_t)i * 4u + 0u] == 0u && out[(size_t)i * 4u + 1u] == 0u &&

@@ -113,7 +113,7 @@ static void test_browse_abi_gate(void)
         QwiAbiInfo info;
         CHECK_OK(qwi_abi_check(&base, &info));
         CHECK(info.abi_version == 1u);
-        CHECK(info.version_major == 0u && info.version_minor == 3u);
+        CHECK(info.version_major == 0u && info.version_minor == 4u);
         CHECK(sizeof(QwiContextOptions) == 48u);
         CHECK(sizeof(QwiSourceInfo) == 152u);
         CHECK(sizeof(QwiFrameInfo) == 60u);

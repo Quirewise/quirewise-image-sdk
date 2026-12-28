@@ -1,5 +1,5 @@
 /// Dart FFI binding and value API for the Quirewise Image SDK (native ABI 1,
-/// package 0.3.0 / M6 complete).
+/// package 0.4.0 / M7 streaming).
 ///
 /// Load a native library from an explicit path with
 /// [QuirewiseImageRuntime.load] (for example

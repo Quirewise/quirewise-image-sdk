@@ -200,9 +200,9 @@ rejected by context creation.  M3 transforms and JPEG use the same limits:
   types).
 * QWIR text prototype `0.1` and QWB binary prototype `0.1` produced by the
   linked Quirewise IR 0.1.0; prototypes, not frozen standards.
-* Product/native release `0.3.0` (M6 read-only browse; M2 0.1.0, M3 0.2.0) with ABI major `1`
-  (appended symbols/status/buffer format/structures only); Dart package `quirewise_image` `0.3.0`.
-  M6 adds 85 exports in total and 40 capability ids (39 before `timeline`).
+* Product/native release `0.4.0` (M6 read-only browse; M2 0.1.0, M3 0.2.0) with ABI major `1`
+  (appended symbols/status/buffer format/structures only); Dart package `quirewise_image` `0.4.0`.
+  The SDK exposes 91 symbols and 45 capability IDs.
 
 ## M6-1 browse additions (probe, source, frame facts, thumbnails)
 
@@ -301,7 +301,9 @@ and the comments in `qwi_browse.h`.
   `sw = max(1, floor((dw*num + floor(den/2))/den))`, `sh` likewise;
   `sx = floor(origin_x_q32/2^32) + vx`, `sy` likewise (arithmetic floor for
   negatives); inside `0<=sx<sw && 0<=sy<sh`:
-  `dx = min(dw-1, floor(((2*sx+1)*den)/(2*num)))`, `dy` likewise; otherwise
+  `dx = min(dw-1, floor(((2*sx+1)*dw)/(2*sw)))`,
+  `dy = min(dh-1, floor(((2*sy+1)*dh)/(2*sh)))` (canonical v2 rounded scaled
+  destination, same as thumbnails and codec `sampling=2`); otherwise
   `(0,0,0,0)`. Output is tight top-down straight RGBA8. A tile equals the
   matching crop of the whole-viewport render byte-for-byte.
 * **Request validation.** zero viewport -> `QWI_E_OUT_OF_RANGE`
@@ -502,3 +504,69 @@ legacy (cache NULL, revision 0).
   (no timeline, `timeline.not_animated`).
 * **Not claimed:** timers, playback threads, audio, editing timelines,
   reverse seeking beyond frame starts, frame-index == time for static sources.
+
+## M7 additions (ABI major still 1; 45 capability ids, 91 exports)
+
+M7 appends three symbols in the first milestone and three more file/reader
+symbols; the capability table appends `probe.locatable.file`, `reader.stats`,
+`view.path`, `view.cache.default` and `memory.budget` (45 ids).  The existing
+ids `view`, `cache` and `accounting` now describe the M7 behaviour below.
+
+| id | supported |
+|---|---|
+| `probe.locatable.file` | `qwi_source_open_path` / alias `qwi_source_open_file`: native-owned UTF-8 file handle (Windows CreateFileW + OVERLAPPED ReadFile; Linux open + pread, 64-bit offsets), thread-safe positional reads on any executor thread, handle closed with the source/context |
+| `reader.stats` | `qwi_source_reader_stats` (`QwiReaderStats`, 104 B): calls, requested/read bytes, max request, min/max offset range, short reads; optional reset; includes open/plan/read traffic |
+| `view.path` | `qwi_view_path`: path (1/2/3), fallback reason, native_region, working/output bytes and scan rows without allocating pixels or reading the source; plan and render agree |
+| `view.cache.default` | reader-backed view with cache == NULL: internal cache bounded by min(32 MiB, total/4), lazy, charged to CACHE/total; disable with `QWI_VIEW_OPTION_NO_DEFAULT_CACHE` or an explicit max_bytes=0 cache |
+| `memory.budget` | `qwi_context_set_memory_budget` / `qwi_context_memory_usage`: default 256 MiB unified session total; reserve-before-allocation for source/decoded/working/output/cache/job/in-flight; bytes + peaks + scratch status; explicit 128 MiB verified |
+
+Changed semantics (reported truthfully, never hidden):
+
+* `view`: reader-backed sources use a persistent per-view Image stream
+  session (bounded checkpoint index, per-view serialisation) when the installed
+  Image provides the plan/session surface; plan chooses native (path 2 or 3) or
+  fallback.  Native paths set `QWI_VIEW_FLAG_NATIVE_REGION`; full-decode
+  fallbacks set `QWI_VIEW_FLAG_POST_CROP`.  Interlaced PNG, animated/multi-frame
+  layouts, orientation-required requests and unsupported formats are reported
+  as fallbacks (never a silent native claim); a fallback is admitted only when
+  its whole requirement fits the session total (S-PNG324-class streams never
+  fall back).  At 1:1 inside the source a source window is used for
+  random-access codecs (BMP/TIFF); scaled requests use a rational origin.
+* `cache`: reader sources are cached under their per-open identity + total
+  size + revision (a reopened/replaced path is a fresh identity).  Reader
+  views default to the internal cache above.  Scaled-window entries
+  (whole-viewport renders; whole scaled image when it fits, otherwise the
+  clipped viewport plus pan margin up to 1920x1080 -> 3840x2160 at a 32 MiB
+  cap) serve later viewports/tiles at the same scale as pure crops
+  (`FROM_CACHE`, 0 decode, 0 reader traffic).  Tile requests inside a larger
+  viewport never build a window.  Zero cache budget, LRU eviction and pressure
+  reclaim remain; a cancelled or superseded request never writes the cache.
+* `accounting`: category `working` now includes persistent stream
+  session/index bytes while a reader view is alive; `scratch_peak_bytes` is
+  exact for streaming paths (flag clear once only exact streaming decodes ran)
+  and `QWI_ACCOUNTING_FLAG_SCRATCH_UNKNOWN` is set from context creation until
+  the first exact stream decode and permanently after any full-frame fallback
+  (its scratch is not observable).  `QwiMemoryUsage` (192 B, legacy 72 B
+  accepted) adds per-category live/peak, `scratch_peak_bytes` and flags.
+
+Limits not claimed: colour management/ICC/gamma (codec RGBA8 only; ICC/gamma
+sources flagged `QWI_LIMIT_COLOUR_UNMANAGED`); >8-bit exact output (flagged
+`QWI_LIMIT_BIT_DEPTH_REDUCED`); a single output raster above 20,000,000
+pixels (ABI hard ceiling — split into viewports/tiles); progressive JPEG until
+its codec package reports a stream plan (currently fallback); interlaced PNG
+large sources may be refused when the full-decode fallback does not fit the
+session budget.
+
+### M7.1 POSIX read-ahead (Linux)
+
+`qwi_source_open_path/open_file` sources on POSIX may prefetch a **sequential PNG
+stream** (native path 3, `png` only) with an 8 MiB ring + 1 MiB chunk buffer:
+9 MiB admitted to `working` before the thread starts and released when the
+decode returns.  Not used for BMP/TIFF/BigTIFF random blocks, JPEG,
+interlaced/fallback, thumbnails, caller-reader sources or Windows.  On tight
+budgets the ring admission fails and the decode continues synchronously (never
+refused because of the ring).  While active, `QwiReaderStats` counts real file
+I/O (background + synchronous preads; ring hits not double-counted), so
+`bytes_read` may exceed the decoder's logical requests by at most the 8 MiB
+ring; outside the window counters keep the callback-call meaning.  No
+background read survives a decode return/cancel/cache hit/render return.

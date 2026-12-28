@@ -465,7 +465,7 @@ void main() {
     final runtime = testRuntime();
     try {
       expect(runtime.capabilities, contains('timeline'));
-      expect(runtime.capabilities.length, 40);
+      expect(runtime.capabilities.length, expectedCapabilities.length);
     } finally {
       await runtime.close();
     }
