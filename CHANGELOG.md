@@ -34,8 +34,8 @@ ABI major remains 1 and all 0.3.0 signatures/layouts are unchanged.
   explicit max_bytes=0 cache disables retention); reader cache identity =
   per-open identity + total size + revision; scaled-window cache for
   whole-viewport pan/zoom (whole scaled image when it fits, otherwise viewport
-  plus pan margin); 256px sub-tiles stay on the direct session-index path and
-  exact-tile cache.
+  plus pan margin); small downscaled JPEG viewports may reuse a horizontal band of up to
+  8 MiB. Other small tiles use the direct session index and exact-tile cache.
 * Large JPEG files opened by path on POSIX use a budgeted 128 KiB read
   window during native decoding. This reduces small reads on shared filesystems.
 * POSIX read-ahead: 8 MiB ring + 1 MiB chunk for sequential PNG streams on

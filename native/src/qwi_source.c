@@ -1060,9 +1060,9 @@ static int qwi_file_open_state(const char *utf8_path, QwiFileReader **out_reader
     return 1;
 }
 
-/* Start the background prefetch thread for an SDK-owned file source.  Called
- * only around a stream decode; returns 1 when this call actually started the
- * thread (the caller must then call qwi__source_prefetch_stop).  Any failure
+/* Start a PNG read-ahead thread or a synchronous JPEG read window for
+ * an SDK-owned file source. A return value of 1 requires the caller to
+ * pair this call with qwi__source_prefetch_stop. Any failure
  * (not an open_path source, already active, budget for the 9 MiB ring not
  * available, allocation/thread failure) simply leaves synchronous pread in
  * place: the decode still works, only without read-ahead. */

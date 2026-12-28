@@ -12,9 +12,8 @@
  * outside the scaled image.  Entries are charged to CACHE and the total
  * budget, evicted by the normal LRU/pressure policy, and only written for the
  * current generation and never after a cancel.  Small tile requests
- * (max viewport side < 1024) keep the exact-tile cache and the direct
- * session-index path; at 1:1 on huge sources no window fits, so the direct
- * path with A's checkpoint index is used.
+ * normally use the direct session index and exact-tile cache. Downscaled
+ * JPEG scans can instead share one bounded horizontal band.
  *
  * Returns 1 when it handled the request (out_status set), 0 when the normal
  * direct path must run. */
@@ -172,9 +171,7 @@ static int qwi_view_try_scaled_window(QwiViewObj *view, const QwiViewRequest *re
         plan->tile_w != request->viewport_width || plan->tile_h != request->viewport_height) {
         return 0;
     }
-    /* A small viewport may still be served from an already cached window
-     * (lookup below), but it never causes a new window render: 256px tiles
-     * keep the exact-tile cache and the fast direct session-index path. */
+    /* Try a covering window before considering a fresh decode. */
     limit = qwi__cache_entry_limit(active_cache);
     if (limit == 0u) {
         return 0;
@@ -259,12 +256,26 @@ static int qwi_view_try_scaled_window(QwiViewObj *view, const QwiViewRequest *re
         return 1;
     }
     if (request->viewport_width < 1024u && request->viewport_height < 1024u) {
-        return 0;
-    }
-
-    /* 2. Miss: choose and render a covering scaled window. */
-    if (qwi_window_select(request, plan, request->viewport_width, request->viewport_height,
-                          limit, &win_x, &win_y, &win_w, &win_h) == 0) {
+        /* A sequential JPEG pays the entropy cost across the entire MCU row.
+         * Cache a scaled horizontal band when it fits in at most a quarter
+         * of the default cache. This also lets horizontal pans reuse the scan.
+         * Retain direct decoding for 1:1 detail, strict budgets and small files. */
+        const uint64_t band_limit = 8u * 1024u * 1024u;
+        if (strcmp(view->source->info.format, "jpg") != 0 ||
+            view->source->total_size < 8u * 1024u * 1024u ||
+            request->scale_num >= request->scale_den ||
+            view->context->budget_working_explicit || view->context->budget_output_explicit ||
+            view->context->budget_decoded_explicit ||
+            plan->sw > band_limit / 4u / (uint64_t)(cy1 - cy0) ||
+            plan->sw > limit / 4u / (uint64_t)(cy1 - cy0)) {
+            return 0;
+        }
+        win_x = 0;
+        win_y = cy0;
+        win_w = (uint32_t)plan->sw;
+        win_h = (uint32_t)(cy1 - cy0);
+    } else if (qwi_window_select(request, plan, request->viewport_width, request->viewport_height,
+                                 limit, &win_x, &win_y, &win_w, &win_h) == 0) {
         return 0;
     }
     win_bytes = (uint64_t)win_w * (uint64_t)win_h * 4u;
