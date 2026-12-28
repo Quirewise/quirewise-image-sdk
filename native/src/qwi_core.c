@@ -99,7 +99,23 @@ QwiStatus qwi_context_create(const QwiContextOptions *options, QwiContext **out_
     context->max_encoded_bytes =
         max_encoded_bytes != 0u ? max_encoded_bytes : QWI_DEFAULT_MAX_ENCODED_BYTES;
     context->max_undo_depth = max_undo_depth != 0u ? max_undo_depth : QWI_DEFAULT_MAX_UNDO_DEPTH;
+    /* M6-2 default budget: source/decoded/working/output inherit the context
+     * limits above; cache defaults to 0 (no retention); live jobs default to
+     * the default scheduling value 0. */
+    context->budget_source_bytes = context->max_encoded_bytes;
+    context->budget_decoded_bytes =
+        context->max_pixels > UINT64_MAX / 4u ? UINT64_MAX : context->max_pixels * 4u;
+    context->budget_working_bytes = context->budget_decoded_bytes;
+    context->budget_output_bytes = context->budget_decoded_bytes;
+    context->budget_cache_bytes = 0u;
+    context->budget_live_jobs = 0u;
+    context->shutdown = 0u;
     context->handles = NULL;
+    if (qwi__sync_init(context) != 0) {
+        free(context);
+        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                         "out of memory initialising the context lock");
+    }
     *out_context = context;
     return QWI_OK;
 }
@@ -112,6 +128,7 @@ void qwi_context_release(QwiContext *context)
         return;
     }
     qwi__error_reset("qwi_context_release");
+    qwi__context_shutdown_sync(context);
     handle = context->handles;
     while (handle != NULL) {
         QwiHandle *next = handle->next;
@@ -119,6 +136,9 @@ void qwi_context_release(QwiContext *context)
             switch (handle->kind) {
             case (uint32_t)QWI_HANDLE_PREVIEW:
                 qwi__preview_payload_free(handle->payload);
+                break;
+            case (uint32_t)QWI_HANDLE_SOURCE:
+                qwi__source_payload_free(handle->payload);
                 break;
             case (uint32_t)QWI_HANDLE_PROJECT:
                 qwi__project_payload_free((QwiProjectObj *)handle->payload);
@@ -129,6 +149,21 @@ void qwi_context_release(QwiContext *context)
             case (uint32_t)QWI_HANDLE_BUFFER:
                 qwi__buffer_payload_free((QwiBufferObj *)handle->payload);
                 break;
+            case (uint32_t)QWI_HANDLE_VIEW:
+                qwi__view_payload_free(handle->payload);
+                break;
+            case (uint32_t)QWI_HANDLE_EXECUTOR:
+                qwi__executor_payload_free(handle->payload);
+                break;
+            case (uint32_t)QWI_HANDLE_JOB:
+                qwi__job_payload_free(handle->payload);
+                break;
+            case (uint32_t)QWI_HANDLE_CACHE:
+                qwi__cache_payload_free(handle->payload);
+                break;
+            case (uint32_t)QWI_HANDLE_TIMELINE:
+                qwi__timeline_payload_free(handle->payload);
+                break;
             default:
                 break;
             }
@@ -138,6 +173,7 @@ void qwi_context_release(QwiContext *context)
         handle = next;
     }
     context->handles = NULL;
+    qwi__sync_free(context);
     context->magic = 0u;
     free(context);
 }
@@ -153,9 +189,14 @@ QwiHandle *qwi__handle_new(QwiContext *context, QwiHandleKind kind, void *payloa
     if (handle == NULL) {
         (void)qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
                         "out of memory allocating a %s handle",
-                        kind == QWI_HANDLE_PREVIEW ? "preview" : kind == QWI_HANDLE_PROJECT
-                            ? "project"
-                            : (kind == QWI_HANDLE_SNAPSHOT ? "snapshot" : "buffer"));
+                        kind == QWI_HANDLE_PREVIEW
+                            ? "preview"
+                            : (kind == QWI_HANDLE_SOURCE
+                                   ? "source"
+                                   : (kind == QWI_HANDLE_PROJECT
+                                          ? "project"
+                                          : (kind == QWI_HANDLE_SNAPSHOT ? "snapshot"
+                                                                         : "buffer"))));
         return NULL;
     }
     handle->next = context->handles;
@@ -213,6 +254,9 @@ void qwi__release_handle(void *handle, QwiHandleKind kind)
     case QWI_HANDLE_PREVIEW:
         qwi__preview_payload_free(payload);
         break;
+    case QWI_HANDLE_SOURCE:
+        qwi__source_payload_free(payload);
+        break;
     case QWI_HANDLE_PROJECT:
         qwi__project_payload_free((QwiProjectObj *)payload);
         break;
@@ -221,6 +265,21 @@ void qwi__release_handle(void *handle, QwiHandleKind kind)
         break;
     case QWI_HANDLE_BUFFER:
         qwi__buffer_payload_free((QwiBufferObj *)payload);
+        break;
+    case QWI_HANDLE_VIEW:
+        qwi__view_payload_free(payload);
+        break;
+    case QWI_HANDLE_EXECUTOR:
+        qwi__executor_payload_free(payload);
+        break;
+    case QWI_HANDLE_JOB:
+        qwi__job_payload_free(payload);
+        break;
+    case QWI_HANDLE_CACHE:
+        qwi__cache_payload_free(payload);
+        break;
+    case QWI_HANDLE_TIMELINE:
+        qwi__timeline_payload_free(payload);
         break;
     default:
         break;
@@ -453,6 +512,7 @@ QwiBuffer *qwi__buffer_new(QwiContext *context, uint8_t *data, size_t size, uint
         }
         return NULL;
     }
+    buffer->context = context;
     buffer->data = data;
     buffer->size = size;
     buffer->format = format;
@@ -468,6 +528,7 @@ QwiBuffer *qwi__buffer_new(QwiContext *context, uint8_t *data, size_t size, uint
         }
         return NULL;
     }
+    qwi__acct_add(context, QWI_ACCT_OUTPUT, (uint64_t)size);
     return (QwiBuffer *)handle;
 }
 
@@ -475,6 +536,9 @@ void qwi__buffer_payload_free(QwiBufferObj *buffer)
 {
     if (buffer == NULL) {
         return;
+    }
+    if (buffer->context != NULL && buffer->context->magic == QWI_CONTEXT_MAGIC) {
+        qwi__acct_sub(buffer->context, QWI_ACCT_OUTPUT, (uint64_t)buffer->size);
     }
     if (buffer->release_fn != NULL) {
         buffer->release_fn(buffer->release_arg);

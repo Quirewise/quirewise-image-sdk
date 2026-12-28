@@ -81,7 +81,7 @@ Options (top-level [CMakeLists.txt](../CMakeLists.txt)):
 | Option | Default | Meaning |
 |---|---|---|
 | `QUIREWISE_IMAGE_SDK_BUILD_SHARED` | `OFF` | build `libquirewise_image_sdk.so` (SOVERSION 1) instead of the static archive |
-| `QUIREWISE_IMAGE_SDK_BUILD_TESTS` | `ON` | build the seven C test executables (also needs `BUILD_TESTING`) |
+| `QUIREWISE_IMAGE_SDK_BUILD_TESTS` | `ON` | build the thirteen C test executables (also needs `BUILD_TESTING`) |
 | `QUIREWISE_IMAGE_SDK_BUILD_EXAMPLES` | `ON` | build `examples/c/qwi_consumer` |
 | `QUIREWISE_IMAGE_SDK_WERROR` | `OFF` | add `-Werror` to the native SDK target (verification runs enable it) |
 
@@ -170,7 +170,7 @@ also covers the failure paths and context release with live handles.
 ```
 include/quirewise/image_sdk/qwi.h
 lib/libquirewise_image_sdk.a            (static)
-lib/libquirewise_image_sdk.so{,.1,.0.2.0} (shared)
+lib/libquirewise_image_sdk.so{,.1,.0.3.0} (shared)
 lib/cmake/QuirewiseImageSdk/...          (Config, ConfigVersion, Targets)
 share/doc/QuirewiseImageSdk/...          (README, CHANGELOG, LICENSE, NOTICE, docs)
 ```

@@ -26,8 +26,8 @@ static void test_version_and_identity(void)
     CHECK(strcmp(qwi_abi_library_id(), "quirewise_image_sdk") == 0);
     CHECK(qwi_version_string() != NULL);
     CHECK(strcmp(qwi_version_string(), QWI_VERSION_STRING) == 0);
-    CHECK(strcmp(qwi_version_string(), "0.2.0") == 0);
-    CHECK(QWI_VERSION_MAJOR == 0 && QWI_VERSION_MINOR == 2 && QWI_VERSION_PATCH == 0);
+    CHECK(strcmp(qwi_version_string(), "0.3.0") == 0);
+    CHECK(QWI_VERSION_MAJOR == 0 && QWI_VERSION_MINOR == 3 && QWI_VERSION_PATCH == 0);
 }
 
 static void test_abi_check_accepts_header_layout(void)
@@ -45,7 +45,7 @@ static void test_abi_check_accepts_header_layout(void)
     CHECK(info.version_patch == (uint32_t)QWI_VERSION_PATCH);
     CHECK(info.reserved == 0u);
     CHECK(info.library_id != NULL && strcmp(info.library_id, QWI_LIBRARY_ID) == 0);
-    CHECK(info.version_string != NULL && strcmp(info.version_string, "0.2.0") == 0);
+    CHECK(info.version_string != NULL && strcmp(info.version_string, "0.3.0") == 0);
 
     /* A successful operational call clears the thread-local error record. */
     CHECK(qwi_error_get(&error) == QWI_OK);
@@ -204,6 +204,11 @@ static void test_capability_table(void)
         "open.jpeg",     "encode.jpeg",      "edit.crop",      "edit.rotate",
         "edit.scale",    "diagnostics.source", "diagnostics.encode",
         "render.region", "preview.indexed", "preview.rows",
+        "probe.info", "probe.locatable", "thumbnail", "orientation.apply",
+        "format.capabilities",
+        "view", "view.scale", "view.estimate", "view.orientation", "budget.set",
+        "executor", "job.cancel", "job.generation", "prefetch", "cache", "accounting",
+        "context.shutdown", "timeline",
     };
     const QwiCapability *capabilities = qwi_capabilities();
     size_t count = 0u;
@@ -266,6 +271,8 @@ static void test_stable_names(void)
         { QWI_E_OUT_OF_RANGE, "out_of_range" },
         { QWI_E_FIDELITY, "fidelity" },
         { QWI_E_CANCELLED, "cancelled" },
+        { QWI_E_STALE, "stale" },
+        { QWI_E_TIMEOUT, "timeout" },
     };
     static const struct {
         QwiErrorCategory category;
@@ -315,6 +322,9 @@ static void test_stable_names(void)
     CHECK((int)QWI_E_NOT_FOUND == 11);
     CHECK((int)QWI_E_OUT_OF_RANGE == 12);
     CHECK((int)QWI_E_FIDELITY == 13);
+    CHECK((int)QWI_E_CANCELLED == 14);
+    CHECK((int)QWI_E_STALE == 15);
+    CHECK((int)QWI_E_TIMEOUT == 16);
     CHECK((int)QWI_ERROR_NONE == 0);
     CHECK((int)QWI_ERROR_INCOMPATIBLE_LIBRARY == 1);
     CHECK((int)QWI_ERROR_INTERNAL == 11);

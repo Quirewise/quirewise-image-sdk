@@ -115,7 +115,7 @@ QwiStatus qwi__check_geometry(QwiContext *context, uint32_t width, uint32_t heig
 
 /* Takes ownership of rgba_taken on every path (frees it on failure). */
 QwiStatus qwi__project_from_rgba_owned(QwiContext *context, uint32_t width, uint32_t height,
-                                       uint8_t *rgba_taken, const QwiSourceInfo *source,
+                                       uint8_t *rgba_taken, const QwiProvenance *source,
                                        QwiProject **out_project)
 {
     QwiState *state = NULL;
@@ -701,7 +701,7 @@ static QwiStatus qwi_open_jpeg(QwiContext *context, const uint8_t *data, size_t 
     QwImagePixelsDecodeOptions options;
     QwStatus image_status;
     uint8_t *rgba = NULL;
-    QwiSourceInfo source;
+    QwiProvenance source;
     QwiStatus status;
 
     status = qwi_jpeg_inspect(context, data, size, &info);
@@ -782,7 +782,7 @@ QwiStatus qwi_open_bytes(QwiContext *context, const uint8_t *data, size_t size,
     QwImagePixelsDecodeOptions options;
     QwStatus image_status;
     uint8_t *rgba = NULL;
-    QwiSourceInfo source;
+    QwiProvenance source;
 
     qwi__error_reset("qwi_open_bytes");
     if (out_project == NULL) {

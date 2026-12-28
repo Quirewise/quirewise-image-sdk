@@ -37,6 +37,12 @@ set(QWI_SOURCES
     src/qwi_project.c
     src/qwi_output.c
     src/qwi_preview.c
+    src/qwi_browse_abi.c
+    src/qwi_source.c
+    src/qwi_view.c
+    src/qwi_async.c
+    src/qwi_cache.c
+    src/qwi_timeline.c
     src/qwi_ir.c)
 
 add_library(quirewise_image_sdk ${QWI_LIBRARY_TYPE} ${QWI_SOURCES})

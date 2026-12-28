@@ -75,6 +75,47 @@ static const QwiCapability qwi_capability_table[] = {
     { "render.region", "Render a bounded snapshot rectangle into straight RGBA8" },
     { "preview.indexed", "Read indexed display frames, pages and layers with a bounded cache" },
     { "preview.rows", "Read only intersecting RGBA8 row spans from a positional source" },
+    { "probe.info",
+      "Classify encoded bytes and report parse-only source and frame facts without decoding "
+      "pixels" },
+    { "probe.locatable",
+      "Open a source from a positional QwiReadAt reader with bounded reads and requested/read "
+      "counters" },
+    { "thumbnail",
+      "Produce a fit-down RGBA8 thumbnail (NEAREST, no upscale) with truthful source, "
+      "orientation and limitation facts" },
+    { "orientation.apply",
+      "Browse display facts and thumbnails apply EXIF orientation once; the editing API keeps "
+      "orientation unapplied" },
+    { "format.capabilities",
+      "Static per-format capability records for the formats verified by this build" },
+    { "view",
+      "Read-only viewport/tile rendering from a full-frame decoded raster (decode-then-crop; "
+      "POST_CROP only, no native region decoder)" },
+    { "view.scale",
+      "Rational-scale view mapping with nearest-neighbour sampling" },
+    { "view.estimate",
+      "Allocation-free view cost estimate and budget pre-flight" },
+    { "view.orientation",
+      "View orientation policy: display-orientation apply or stored raster" },
+    { "budget.set",
+      "Context budget caps for source, decoded, working, output, cache and live jobs" },
+    { "executor",
+      "Worker-pool executor with asynchronous view jobs: submit, poll, wait, result, drain and release" },
+    { "job.cancel",
+      "Cancellation of a queued or running job from any thread (atomic flag; never queued)" },
+    { "job.generation",
+      "Per-view uint64 generation: a current submit/render bumps it; superseded job results are QWI_E_STALE" },
+    { "prefetch",
+      "Lowest-priority prefetch submits (QWI_VIEW_REQUEST_PREFETCH) and qwi_executor_set_prefetch; queued prefetch is cancelled eagerly by a current request" },
+    { "cache",
+      "Bounded LRU cache of rendered view outputs keyed by content tag, revision, frame, orientation, colour, scale, viewport/tile and origins; FROM_CACHE is truthful; invalidation and stats" },
+    { "accounting",
+      "qwi_context_accounting: per-category live/peak bytes and decode/copy/cache counters; codec scratch is explicitly unknown" },
+    { "context.shutdown",
+      "qwi_context_shutdown: refuses all new work (context.closed), cancels and drains jobs up to a timeout; repeatable" },
+    { "timeline",
+      "qwi_timeline_create/release/info/frame/at/seek_index: host-clocked animation timing plan for APNG/GIF/animated WebP (frame delays, loop wrap, finite boundary errors, cover-excluded animation indexes with view_frame_index mapping)" },
     { NULL, NULL }
 };
 
@@ -116,6 +157,10 @@ const char *qwi_status_name(QwiStatus status)
         return "cancelled";
     case QWI_E_FIDELITY:
         return "fidelity";
+    case QWI_E_STALE:
+        return "stale";
+    case QWI_E_TIMEOUT:
+        return "timeout";
     default:
         return "unknown";
     }

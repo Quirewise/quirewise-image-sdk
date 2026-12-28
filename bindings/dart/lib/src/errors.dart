@@ -25,6 +25,12 @@ enum ImageFailure {
   memory,
   state,
   notFound,
+  // M6 appended statuses (QWI_E_STALE = 15, QWI_E_TIMEOUT = 16).  The native
+  // error category still names the family; these two values preserve the
+  // distinct appended statuses so callers can tell "superseded by a newer
+  // generation" and "wait timed out" from a generic state/cancel error.
+  stale,
+  timeout,
 }
 
 /// Base error interface matching the public Dart contract: stable [code], [operation]
@@ -188,4 +194,15 @@ ImageFailure failureFromNativeCategory(int category) {
     default:
       return ImageFailure.internal;
   }
+}
+
+/// Maps a native [QwiStatus] and category to the public failure family.
+///
+/// The appended M6 statuses `QWI_E_STALE` (15) and `QWI_E_TIMEOUT` (16) keep
+/// distinct [ImageFailure] values even though their coarse native category is
+/// an existing one.  Every other status uses the category mapping.
+ImageFailure failureFromNativeStatus(int status, int category) {
+  if (status == qwiEStale) return ImageFailure.stale;
+  if (status == qwiETimeout) return ImageFailure.timeout;
+  return failureFromNativeCategory(category);
 }

@@ -1,0 +1,33 @@
+{
+  "options": {
+    "workers": 2,
+    "queueDepth": 8,
+    "prefetch": true,
+    "cacheBudget": 1048576
+  },
+  "steps": [
+    {"op": "open", "name": "a", "file": "../../../tests/fixtures/sample-3x2.png"},
+    {"op": "view", "name": "v", "input": "a", "revision": 1},
+    {"op": "request", "name": "j1", "viewport": [3, 2], "scale": [1, 1], "origin": [0, 0], "frame": 0},
+    {"op": "await", "job": "j1"},
+    {"op": "zoom", "name": "j2", "viewport": [6, 4], "scale": [2, 1]},
+    {"op": "await", "job": "j2"},
+    {"op": "pan", "name": "j3", "viewport": [2, 1], "scale": [1, 1], "origin": [1, 1]},
+    {"op": "await", "job": "j3"},
+    {"op": "prefetch", "name": "p1", "viewport": [4, 3]},
+    {"op": "await", "job": "p1"},
+    {"op": "request", "name": "j4", "viewport": [4, 3]},
+    {"op": "await", "job": "j4"},
+    {"op": "open", "name": "b", "file": "../../../tests/fixtures/jpeg-rgb-4x3.jpg"},
+    {"op": "switch", "name": "v2", "input": "b", "revision": 1},
+    {"op": "request", "name": "j5", "viewport": [8, 6]},
+    {"op": "await", "job": "j5"},
+    {"op": "cache_stats"},
+    {"op": "accounting"},
+    {"op": "close", "what": "view", "name": "v"},
+    {"op": "close", "what": "view", "name": "v2"},
+    {"op": "close", "what": "input", "name": "a"},
+    {"op": "close", "what": "input", "name": "b"},
+    {"op": "close", "what": "session"}
+  ]
+}

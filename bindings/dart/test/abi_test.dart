@@ -24,9 +24,11 @@ void main() {
         expectLibraryIdentity(runtime);
         expect(runtime.isClosed, isFalse);
         expect(runtime.capabilities, expectedCapabilities);
-        // Every advertised capability is a non-empty stable token.
+        // Every advertised capability is a non-empty stable token.  The
+        // appended M6-1 id `thumbnail` is a single token (the other appended
+        // ids are dotted), so a single lowercase token is accepted.
         for (final String id in runtime.capabilities) {
-          expect(id, matches(RegExp(r'^[a-z0-9]+(\.[a-z0-9]+)+$')));
+          expect(id, matches(RegExp(r'^[a-z0-9]+(\.[a-z0-9]+)*$')));
         }
         // Features outside ABI 1 are not published.
         for (final String id in runtime.capabilities) {
@@ -157,6 +159,8 @@ void main() {
           'memory',
           'state',
           'notFound',
+          'stale',
+          'timeout',
         ],
       );
     });

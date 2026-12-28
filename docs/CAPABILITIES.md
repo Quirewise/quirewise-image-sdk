@@ -9,7 +9,7 @@ same ABI major 1 and append symbols, one status (`QWI_E_FIDELITY = 13`), one
 buffer format (`QWI_BUFFER_JPEG = 5`) and two structures; no existing
 signature, numeric value or structure layout changed.
 
-## Published capabilities (22 ids, in table order)
+## Published capabilities (40 ids, in table order)
 
 ### M2 capabilities (preserved)
 
@@ -49,6 +49,29 @@ The final three identifiers are documented in [Preview access](PREVIEW.md).
 | `render.region` | Intersect placements with a rectangle, preserving paint order | C and Dart preview tests |
 | `preview.indexed` | Indexed decode, timing, bounded retention and independent output | C and Dart preview tests |
 | `preview.rows` | Read selected RGBA spans directly through a C callback | C preview test |
+
+### M6-1 browse additions
+
+| Capability | Behaviour |
+|---|---|
+| `probe.info` | `qwi_probe_bytes` classifies encoded bytes (unknown / supported / known-unsupported / corrupt) without decoding pixels; `qwi_source_info` reports parse-only format, stored/display dimensions, raw orientation, alpha semantics, bit depth, channels, frame/page/layer/animation counts, cover, operations, limitations and content tag; `qwi_source_frame_info` reports per-index kind/dimensions/bbox/delay/loop facts without decoding |
+| `probe.locatable` | `qwi_source_open_readat` opens a source from a positional `QwiReadAt` reader: bounded reads (never past total size), handle-local requested/read counters, short-read classification, no full copy |
+| `thumbnail` | `qwi_source_thumbnail` produces a fit-down RGBA8 `QwiBuffer` with NEAREST mapping, no upscale, truthful source (`FULL_DECODE_SAMPLED` / `REDUCED_DECODE` / `EMBEDDED`), orientation, colour and limitation facts |
+| `orientation.apply` | Browse display dimensions and `QWI_ORIENTATION_APPLY` thumbnails apply EXIF orientation once (JPEG 1..8); the editing API still never applies it |
+| `format.capabilities` | `qwi_format_capabilities` returns a static per-format record (`flags`, `operations`, `limitations`, `colour_policy`, `format`) for the formats verified by this build |
+| `view` | `qwi_view_create`/`qwi_view_render` render a viewport tile from a full-frame decoded raster with the frozen nearest mapping: rational scale, signed Q32.32 origin, tiles byte-identical to the whole-viewport crop, transparent outside the scaled image, per-frame (cover/pages) addressing. `QWI_VIEW_FLAG_POST_CROP` always; `NATIVE_REGION`/`FROM_CACHE` never set |
+| `view.scale` | rational scale `num/den`: `sw = max(1, floor((dw*num + floor(den/2))/den))`; `QWI_VIEW_FLAG_SCALED` when the scaled dims differ from the display dims; checked 64-bit arithmetic for extreme ratios/origins |
+| `view.estimate` | `qwi_view_estimate` reports decoded/working/output/cache bytes and path flags (same validation as render) without allocating pixels or decoding; budget pre-flight refuses before any full-frame decode |
+| `view.orientation` | `QwiViewOptions.orientation`: APPLY (display-orientation dims, one EXIF transform, `ORIENTATION_APPLIED` only when a transform actually ran) or STORED (stored raster, no flag) |
+| `budget.set` | `qwi_context_set_budget` replaces the context caps (source/decoded/working/output/cache/live jobs); 0 = default/inherit; values above hard ceilings -> `QWI_E_OUT_OF_RANGE` `budget.<category>`; exceeding at estimate/render -> `QWI_E_LIMIT` `budget.<category>` before allocation |
+| `executor` | `qwi_executor_create`/`submit`/`drain`/`release`: worker-pool executor, FIFO queue, poll/wait/result/release jobs; default 1 worker, 32 queued, max_live_jobs inherited from the context budget |
+| `job.cancel` | `qwi_job_cancel`: callable from any thread; queued jobs become CANCELLED immediately, running jobs stop at the next decode cancel poll, terminal jobs unchanged; never waits on the queue |
+| `job.generation` | per-view uint64 generation bumped by a current submit (and by qwi_view_render); a newer current request makes older job results `QWI_E_STALE` (`job.stale`), never delivered |
+| `prefetch` | `QWI_VIEW_REQUEST_PREFETCH` / `qwi_executor_set_prefetch`: lowest-priority prefetch (off by default), does not bump generation, warms the view cache; a current submit eagerly cancels queued prefetch |
+| `cache` | bounded LRU cache of rendered output tiles (not decoded rasters), keyed by content tag/size+revision+frame+orientation+colour+output kind+scale+viewport+tile+origins; FROM_CACHE truthful; stats/clear/set_budget/invalidate_source/invalidate_generation; reader-backed sources are not cached |
+| `accounting` | `qwi_context_accounting`: live/peak bytes for source, decoded, working, cache, output, job_metadata; cache/decode/copy counters; scratch is explicitly unknown (flag + UINT64_MAX) |
+| `context.shutdown` | `qwi_context_shutdown`: refuses all new work (`context.closed`), cancels and drains jobs up to a timeout, repeatable; queries/stats/release keep working |
+| `timeline` | `qwi_timeline_create/release/info/frame/at/seek_index`: host-clocked animation timing plan for APNG/GIF/animated WebP (QwiTimelineInfo/Frame/Position): per-frame delays/starts, loop wrap (infinite / N iterations / one play), finite end -> `timeline.time`, boundaries start the next frame/iteration, cover-excluded animation indexes with view_frame_index mapping, static/TIFF -> `timeline.not_animated` |
 
 All transforms are whole-canvas, all-or-nothing edits: success publishes a new
 immutable state and records the previous state for `qwi_undo`; failure leaves
@@ -177,5 +200,305 @@ rejected by context creation.  M3 transforms and JPEG use the same limits:
   types).
 * QWIR text prototype `0.1` and QWB binary prototype `0.1` produced by the
   linked Quirewise IR 0.1.0; prototypes, not frozen standards.
-* Product/native release `0.2.0` with ABI major `1` (appended symbols/status/
-  buffer format/structures only); Dart package `quirewise_image` `0.2.0`.
+* Product/native release `0.3.0` (M6 read-only browse; M2 0.1.0, M3 0.2.0) with ABI major `1`
+  (appended symbols/status/buffer format/structures only); Dart package `quirewise_image` `0.3.0`.
+  M6 adds 85 exports in total and 40 capability ids (39 before `timeline`).
+
+## M6-1 browse additions (probe, source, frame facts, thumbnails)
+
+Appended to ABI 1: 10 symbols (55 exports), 5 capability ids above, statuses
+`QWI_E_STALE = 15` and `QWI_E_TIMEOUT = 16` (names `stale`, `timeout`; produced
+by the later M6-3 job API), new structures only, and a separate
+`qwi_browse_abi_check()` layout gate. `QWI_BROWSE_API_VERSION` is 1. See
+[API.md §11](API.md#11-m6-1-browse-additions-source-probe-frames-thumbnails)
+and the contract comments in `qwi_browse.h`.
+
+* **Classification.** `qwi_probe_bytes` returns `QWI_OK` with
+  `QwiSourceInfo.detect` = unknown / supported / known-unsupported / corrupt,
+  without decoding pixels and without context limits. `qwi_source_open_bytes` /
+  `qwi_source_open_readat` accept only supported content:
+  `QWI_E_UNSUPPORTED` + `probe.unknown_format` or `probe.known_unsupported`,
+  `QWI_E_CORRUPT` + `probe.corrupt` (zero-length input: `input.empty`).
+  Parsed header dimensions above the context limits return `QWI_E_LIMIT` +
+  `limit.dimension` / `limit.pixels` before any pixel allocation (e.g. a
+  header-valid 100000x100000 PNG). Extensions are never consulted; wrong
+  extensions decode by content.
+* **Orientation (browse only).** Display dimensions are post-orientation:
+  EXIF orientation n = 1..4 keeps stored dimensions, 5..8 swaps them; the
+  mapping is the eight-case EXIF transpose. `QWI_ORIENTATION_APPLY` is the
+  thumbnail default; `QWI_ORIENTATION_STORED` returns stored pixels. A decoder
+  that already returns upright pixels sets `QWI_SOURCE_FLAG_ORIENTATION_APPLIED`
+  and nothing is applied twice. The editing API is unchanged: JPEG import
+  never applies orientation.
+* **Frame indexes.** Addressable index space = `0 .. frame_count-1`; see
+  API.md §11.2. A separate APNG cover is index 0 kind `QWI_FRAME_COVER` and is
+  excluded from `animation_frame_count`; the animation frames follow it. The
+  cover is never counted as animation support. TIFF pages and PSD layers keep
+  their independent per-index geometry; indices outside the range are
+  `QWI_E_OUT_OF_RANGE` (`frame.index`).
+* **Thumbnail geometry.** Contain fit, never upscale:
+  `dw<=bw && dh<=bh` -> `(dw,dh)`; otherwise `f=min(bw/dw,bh/dh)` and
+  `dst=max(1,floor(d* f+0.5))`. NEAREST only:
+  `src_x=min(dw-1,floor((2*dx+1)*dw/(2*dst_w)))` (same on y) on
+  display-oriented pixels. `box_width`/`box_height` one zero = the other side;
+  both zero = `QWI_E_OUT_OF_RANGE` (`thumbnail.box`). Only
+  `QWI_THUMB_NEAREST` and `QWI_COLOUR_CODEC_RGBA8` are implemented and
+  advertised. The full-decode+NEAREST path is the baseline; `EMBEDDED` and
+  `REDUCED_DECODE` are reported only when that path actually ran.
+* **Limitations are explicit.** `QwiSourceInfo.limitations` and
+  `QwiThumbnailInfo.limitations` carry `QWI_LIMIT_ALPHA_NOT_PRESERVED` when the
+  decoder flattens source alpha, and `QWI_LIMIT_COLOUR_UNMANAGED` for every
+  source (codec sample values, no ICC/gamma).  Since the m63 Image/TIFF
+  handover TIFF RGBA ExtraSamples=2 (unassociated/straight alpha) is preserved
+  exactly (alpha STRAIGHT, no alpha limitation, REQUIRE_ALPHA_EXACT succeeds);
+  TIFF ExtraSamples=1 (associated alpha) is still flattened and reported
+  `QWI_ALPHA_ASSOCIATED` + `QWI_LIMIT_ALPHA_NOT_PRESERVED`; GIF transparency is
+  preserved after the M6-1 GIF straight-alpha fix.
+  `QWI_THUMB_OPTION_REQUIRE_ALPHA_EXACT` makes a flattening request fail with
+  `QWI_E_UNSUPPORTED` (`alpha.unsupported`) instead of returning flattened
+  pixels; without it, flattened output is returned but the limitation flag is
+  always set. Full exact-alpha claims rely on APNG, lossless animated WebP, GIF
+  with transparency, PNG and now straight-alpha TIFF pages.
+* **Read accounting.** `QwiSourceInfo.requested_bytes` / `read_bytes` are
+  handle-local counters from the SDK reader wrapper. A copied source counts
+  the initial copy; borrowed bytes count no copy; readat sources count actual
+  reader calls. In this revision Image's `info_from` materialises the whole
+  declared range, so a positional source reports `requested_bytes ==
+  read_bytes == total_bytes` after open (never more); later frame_info /
+  thumbnail calls read again and increase the counters. A short read before
+  `total_size` is `QWI_E_CORRUPT` with category `io` and detail
+  `source.short_read`; a short read at EOF ends as `probe.corrupt`. The reader
+  is never asked past `total_size`.
+* **Sharing.** `qwi_source_share` shares copied-byte sources into another
+  context (immutable content refcounted, already-parsed facts reused, its own
+  zero counters); borrowed-byte and readat sources are not shareable
+  (`source.not_shareable`). Releases are idempotent; buffers remain valid
+  after source release until `qwi_buffer_release()` / context release.
+* **Not in M6-1:** viewport/scale/tiling (`qwi_view_*`), async jobs/cancel
+  generations (`qwi_executor_*`, `qwi_job_*`), cache/budget accounting
+  (`qwi_cache_*`, `qwi_context_set_budget`), timeline/pages playback
+  (`qwi_timeline_*`). `QWI_OP_REGION_NATIVE` is never set; no native region
+  decoder exists at baseline. M6-2 adds the view/estimate/budget slice below;
+  M6-3..M6-4 are separate stages.
+
+
+## M6-2 view additions (QwiView, estimate, context budget)
+
+Appended to ABI 1: 5 symbols (60 exports), 5 capability ids above and five new
+structures (`QwiViewOptions` 36, `QwiViewRequest` 72, `QwiViewResult` 72,
+`QwiViewCost` 88, `QwiBudget` 64). No existing struct/symbol changed; the
+M6-1 `QwiBrowseAbiCheck`/`QwiBrowseLayout` gate is unchanged. Full contract:
+[API.md §12](API.md#12-m6-2-view-additions-qwiview-cost-estimate-context-budget)
+and the comments in `qwi_browse.h`.
+
+* **Path truthfulness (POST_CROP only).** Every view is a full-frame decode of
+  the selected frame, then the SDK's nearest mapping/crop. `QWI_VIEW_FLAG_POST_CROP`
+  is always set; `QWI_VIEW_FLAG_NATIVE_REGION` and `QWI_VIEW_FLAG_FROM_CACHE`
+  are never set in M6-2. No native region/row decoder is claimed. The M6-2
+  full-frame decode uses Image's browse decode at the exact frame dims; A's
+  M6-2 region entry is `FULL_DECODE_THEN_CROP` only as well.
+* **Geometry.** Display dims `(dw,dh)` after the orientation policy;
+  `sw = max(1, floor((dw*num + floor(den/2))/den))`, `sh` likewise;
+  `sx = floor(origin_x_q32/2^32) + vx`, `sy` likewise (arithmetic floor for
+  negatives); inside `0<=sx<sw && 0<=sy<sh`:
+  `dx = min(dw-1, floor(((2*sx+1)*den)/(2*num)))`, `dy` likewise; otherwise
+  `(0,0,0,0)`. Output is tight top-down straight RGBA8. A tile equals the
+  matching crop of the whole-viewport render byte-for-byte.
+* **Request validation.** zero viewport -> `QWI_E_OUT_OF_RANGE`
+  `view.viewport`; zero scale -> `QWI_E_OUT_OF_RANGE` `view.scale`; tile all
+  four zero = whole viewport, otherwise non-empty and inside the viewport or
+  `QWI_E_OUT_OF_RANGE` `view.tile`; frame >= frame_count -> `QWI_E_OUT_OF_RANGE`
+  `frame.index`; invalid enum/request flags -> `QWI_E_INVALID_ARGUMENT`
+  `argument.enum`; headers -> `QWI_E_ABI` `browse.struct_size` /
+  `browse.version`; nonzero reserved -> `browse.reserved`. Failure clears the
+  result and returns no buffer.
+* **Orientation.** `QwiViewOptions.orientation` default APPLY (1) maps display
+  pixels; STORED (0) maps the stored raster (a pending-rotation JPEG uses
+  stored dims). `QWI_VIEW_FLAG_ORIENTATION_APPLIED` is set only when an EXIF
+  transform actually ran: never for identity orientation, a decoder that
+  already returns upright pixels, or STORED. This differs from the M6-1
+  thumbnail's `orientation_applied` 0/1 value, which is 1 for any AUTO
+  thumbnail whose source carries a tag (including identity 1). `SCALED` is set
+  when `sw!=dw` or `sh!=dh`. Application order per frame.
+* **Frames.** Frame indexes are the M6-1 addressable space: APNG cover is
+  index 0 and 1.. are animation; GIF/WebP animation frames and TIFF pages
+  6x4/3x5/8x2 keep their own dims (the per-frame thumbnails agree byte-for-byte
+  with the view). Tiered pages are not composited; each page is its own frame.
+* **Costs and estimate.** `decoded_bytes` = full-frame decode raster in
+  A's codec out_format (stored dims x bytes/px; equals `QwImagePixelsStats.decoded_bytes`),
+  `working_bytes` = `dw*dh*4` display RGBA8 staging, `output_bytes` =
+  tile_w*tile_h*4, `cache_bytes` = 0. `qwi_view_estimate` reports the same
+  geometry/flags the render would use without allocating pixels or decoding.
+  A's stats can be smaller than the conservative estimate for content-dependent
+  codec formats: optimized GIF frames that turn out opaque decode RGB24
+  (288 B) while the source out_format implies RGBA32 (384 B estimate);
+  `QwiViewResult.decoded_bytes` is the actual stat. The estimate of
+  single-frame positional sources does not touch the reader.
+* **Budgets.** `qwi_context_set_budget` replaces the effective caps; 0 restores
+  the default/inherit value (source = `max_encoded_bytes`; decoded, working,
+  output = `max_pixels*4`; cache = 0 no retention; live jobs = 0 default
+  scheduling). A nonzero value above its hard ceiling is
+  `QWI_E_OUT_OF_RANGE` `budget.<category>` and changes nothing. Pre-flight
+  before any full-frame decode: source -> decoded -> working -> context
+  `max_dimension`/`max_pixels` on the tile -> output; failure is `QWI_E_LIMIT`
+  `budget.<category>` (or `limit.dimension`/`limit.pixels`), publishes
+  nothing and leaves the same handle usable for a smaller request. A restored
+  budget (zeros) lets the original request succeed again. `max_cache_bytes`
+  and `max_live_jobs` are stored for M6-3; no cache/job exists in M6-2.
+* **Lifetime.** A view holds a reference to the source's immutable content:
+  releasing the source does not invalidate it. Views are context-owned like
+  every handle; `qwi_context_release` frees them. `generation` on
+  `QwiViewResult` bumps by 1 per `qwi_view_render` call on the view.
+* **M6-2 limits, now lifted in M6-3.** No ICC/gamma or blending at view time
+  (codec samples, RGBA8).  Since the m63 Image/TIFF handover TIFF
+  ExtraSamples=2 straight-alpha pages are view-exact; ExtraSamples=1
+  associated alpha is still flattened (check `QwiSourceInfo.alpha` /
+  `limitations`, as a view result has no limitation field).  Async
+  jobs/cancel/generations, cache objects, accounting and context shutdown are
+  provided in M6-3 (next section).  Timeline is provided in M6-4 (later section).
+
+
+## M6-3 async executor, jobs, prefetch, cache, accounting, shutdown
+
+39 capability ids: the M6-2 table plus `executor`, `job.cancel`,
+`job.generation`, `prefetch`, `cache`, `accounting`, `context.shutdown`
+(appended in that order).  Nineteen new exports (79 total).  The M6-1
+`QwiBrowseAbiCheck` gate is unchanged; M6-3 structures carry
+`struct_size`/`version` and are validated per call.  The 40-byte
+`QwiViewOptions` replaces the 36-byte M6-2 layout, which is still accepted as
+legacy (cache NULL, revision 0).
+
+* **Executor.** `qwi_executor_create(context, options, &ex)`.  Defaults:
+  1 worker (1..64), queue_depth 32 (1..4096 queued), prefetch_enabled 0,
+  max_live_jobs 0 -> min(nonzero context `budget.max_live_jobs`,
+  worker_count + queue_depth) (1..4096).  Bad options ->
+  `executor.options` / `argument.enum` / `browse.reserved`.  Submit validates
+  the request exactly like estimate/render (same errors; budget pre-flight at
+  submit, `QWI_E_LIMIT budget.live_jobs` at the queue/live cap) and on
+  failure creates no job.  `qwi_executor_release` cancels pending + running
+  work and returns when its workers stop; job handles stay valid until
+  `qwi_job_release`.  `qwi_executor_drain(ex,timeout_ms)` returns OK or
+  `QWI_E_TIMEOUT executor.timeout`.
+* **Jobs.** States QUEUED 0 / RUNNING 1 / SUCCEEDED 2 / FAILED 3 /
+  CANCELLED 4.  `qwi_job_wait` returns OK for any terminal state and
+  `QWI_E_TIMEOUT job.timeout` when still queued/running (0 immediate,
+  `QWI_WAIT_INFINITE`); `qwi_job_poll` never waits.  `qwi_job_result` before
+  terminal -> `QWI_E_STATE job.not_ready`; cancelled -> `QWI_E_CANCELLED
+  job.cancelled`; failed -> the original error; succeeded but a newer current
+  submit/render on the same view bumped the generation -> `QWI_E_STALE
+  job.stale` with NULL buffer.  Success + current returns a fresh NEW
+  `QwiBuffer` on every call (job's own copy until release).  `qwi_job_cancel`
+  is safe from any thread: queued -> CANCELLED immediately; running -> stops
+  at the next decode cancel poll; terminal unchanged; cancel latency does not
+  depend on queue length.  `qwi_job_release` is idempotent; after release
+  calls return `QWI_E_CLOSED closed.handle`.
+* **Generation/prefetch.** A current submit bumps the view's shared uint64
+  generation (same counter as `qwi_view_render`, which also bumps it on a
+  rejected request) and eagerly cancels queued prefetch for that view.  A
+  prefetch submit does not bump and carries the current generation.  Prefetch
+  is off by default; without it `QWI_VIEW_REQUEST_PREFETCH` -> `QWI_E_UNSUPPORTED
+  view.prefetch_disabled`; render/estimate reject the bit with `argument.enum`.
+  `qwi_executor_set_prefetch(ex,0)` cancels queued prefetch.
+* **Cache.** Rendered output tiles only (no decoded-raster cache).  Key:
+  source content_tag + total_bytes, view revision, frame, orientation,
+  colour_policy, output kind (1 = RGBA8 view tile), scale num/den, viewport
+  w/h, resolved tile x/y/w/h, origin_x/y_q32.  Only sources with
+  `QWI_SOURCE_FLAG_CONTENT_TAG_KNOWN` (byte sources) are cached; reader
+  handles are not (accepted limitation).  LRU with max_bytes (0 = disabled),
+  max_entries (0 = no cap), max_entry_bytes (0 = no cap); context
+  `budget.max_cache_bytes` (when nonzero) is a further cap.  Hit: new
+  `QwiBuffer` copy, `QWI_VIEW_FLAG_FROM_CACHE`, decoded_bytes 0,
+  working_bytes 0, cache_bytes = entry bytes; generation still bumps for a
+  sync render.  Miss: decode; admitted -> cache_bytes = entry bytes else 0.
+  Jobs are cache-aware too: a hit returns FROM_CACHE; prefetch warms the
+  cache for later current jobs/renders; results still pass the generation
+  check.  `qwi_view_estimate` never consults the cache.  `qwi_cache_stats`
+  reports hits, misses, evictions, entries, bytes, peak_bytes, stores,
+  rejected_too_large, invalidations and the three caps.  `qwi_cache_clear`
+  empties entries/bytes but keeps cumulative counters and peak.
+  `qwi_cache_set_budget(cache,max_bytes)` changes the cap.  Invalidation:
+  `qwi_cache_invalidate_source(cache, content_tag)`;
+  `qwi_cache_invalidate_generation(cache, revision)` removes entries whose
+  view revision equals the argument (not the view generation counter).
+  Releasing a cache detaches it from live views.
+* **Accounting.** `qwi_context_accounting`: live+peak bytes for source
+  (immutable copied source), decoded (codec raster during render), working
+  (display RGBA8 staging), cache (retained entries), output (all live
+  QwiBuffer pixel bytes), job_metadata (job bookkeeping while a handle
+  exists); cache_hits/cache_misses/cache_evictions/decode_calls/copy_calls;
+  peaks are high-water marks since context creation.  `flags` always has
+  `QWI_ACCOUNTING_FLAG_SCRATCH_UNKNOWN`; `scratch_peak_bytes` = UINT64_MAX
+  (codec scratch is not observable).
+* **Shutdown.** `qwi_context_shutdown(ctx,timeout_ms)` marks the context shut
+  down, cancels queued+running jobs of every executor and waits up to the
+  timeout (OK / `QWI_E_TIMEOUT context.timeout`), repeatable and idempotent.
+  Afterwards source open (bytes and readat), view create, executor/cache
+  create, submit and sync render return `QWI_E_CLOSED context.closed`.
+  Queries, stats, poll/wait/result/cancel/release still work; buffers
+  returned before shutdown stay valid until released.  `qwi_context_release`
+  shuts down and frees.
+* **Error tokens added:** `context.closed`, `closed.handle`,
+  `view.prefetch_disabled`, `executor.options`, `budget.live_jobs`,
+  `job.not_ready`, `job.cancelled`, `job.stale`, `job.timeout`,
+  `executor.timeout`, `context.timeout`; also `argument.context` when a view
+  names a cache from another context.
+* **Not claimed in M6-3:** decoded-raster caching, reader-backed source
+  caching, prefetch admission beyond the cache/queue limits, cancellation of
+  the reader materialisation inside Image, scratch-byte accounting.
+
+
+## M6-4 timeline (host-clocked animation)
+
+40 capability ids: the M6-3 table plus `timeline` (appended).  Six new exports
+(85 total): `qwi_timeline_create`, `qwi_timeline_release`, `qwi_timeline_info`,
+`qwi_timeline_frame`, `qwi_timeline_at`, `qwi_timeline_seek_index`.
+
+* **Scope.** A `QwiTimeline` is a context-owned, read-only timing plan over an
+  animated source (APNG, GIF, animated WebP).  `qwi_timeline_create(source,&tl)`
+  reads the engine's parsed facts (QwiFrameInfo delay_ms / loops / has_loop)
+  and never decodes pixels.  Static PNG/JPEG, multi-page TIFF, cover-only and
+  other non-animated sources -> `QWI_E_UNSUPPORTED` `timeline.not_animated`
+  (no handle).  No timers/threads: the host passes elapsed time to
+  `qwi_timeline_at()`.  Create is new work: after `qwi_context_shutdown` ->
+  `QWI_E_CLOSED` `context.closed`; the queries stay usable after shutdown.
+  A timeline holds a source reference, so the source may be released first.
+  `qwi_timeline_release` is a no-op for NULL / already released.
+* **Frame indexes.** Timeline frame indexes count animation frames only (cover
+  excluded).  `QwiTimelineFrame.view_frame_index` is the index to pass to
+  `QwiViewRequest.frame`/`qwi_source_frame_info`: animation index + 1 for an
+  APNG with a separate cover (cover is view frame 0), equal otherwise.
+* **Timing.** `QwiTimelineInfo` = frame_count, has_loop, loops,
+  total_duration_ms (sum of delays = one iteration).  has_loop=1 loops=0 =
+  infinite (wrap any uint64 time); has_loop=1 loops=N = iterations 0..N-1,
+  time >= N*total -> `QWI_E_OUT_OF_RANGE` `timeline.time` (N*total overflow-
+  checked; a limit above UINT64_MAX is effectively unbounded); has_loop=0 =
+  one play, time >= total -> same error.  Boundaries start the next frame /
+  next iteration.  All-zero delays: only time 0 valid (frame 0, iteration 0),
+  any greater time -> timeline.time.
+* **Position fields (accepted clarification c2710cf).** `frame_index`,
+  `frame_delay_ms`, `iteration`, `local_ms` = time since the ITERATION's
+  start (0 .. total-1), `frame_start_ms` = frame offset in one iteration,
+  `iteration_start_ms` = absolute iteration start, `frame_local_ms` =
+  local_ms - frame_start_ms (0 .. delay-1).  Frozen corpus checks: APNG
+  blend/dispose delays 100/200/300/100/50 total 750 loops 3 has_loop 1
+  (t=2249 -> frame 4, iteration 2, local_ms 749, frame_start 700,
+  frame_local 49, iteration_start 1500; 2250 OOR); cover APNG 200/300 total
+  500 loops 1 (cover excluded, 2 frames; 500 OOR); GIF dispose2 80/160/240/100
+  total 580 loops 3 (579 -> frame 3, iteration 0, local 579; 580 ->
+  frame 0, iteration 1; 1740 OOR); GIF optimized 60/120/180/90 total 450
+  loops 0 has_loop 1 infinite (t=10000 -> frame 1, iteration 22, local_ms 100,
+  frame_start 60, frame_local 40, iteration_start 9900); WebP
+  70/140/210/280 total 700 loops 2 (700 -> frame 0, iteration 1; 1400 OOR).
+* **Seek.** `qwi_timeline_seek_index(tl,index,&pos)` -> start of animation
+  frame index in iteration 0: iteration 0, local_ms = frame_start_ms =
+  starts[index], frame_local_ms 0, iteration_start_ms 0; index out of range
+  -> `frame.index`.  `qwi_timeline_frame(tl,index,&frame)` gives
+  delay_ms/start_ms/view_frame_index (OOB -> frame.index).
+* **Reference readback (m64 tests).** Composed frames rendered through
+  `qwi_view_render` with `QwiViewRequest.frame = view_frame_index` equal the
+  lead reference RGBA dumps for all APNG blend/dispose frames (5), cover +
+  cover animation frames (cover excluded from timeline, mapping +1 included),
+  GIF dispose2 and optimized (4+4), WebP (4), and TIFF pages 0..2 via view
+  (no timeline, `timeline.not_animated`).
+* **Not claimed:** timers, playback threads, audio, editing timelines,
+  reverse seeking beyond frame starts, frame-index == time for static sources.
