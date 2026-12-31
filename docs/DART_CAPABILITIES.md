@@ -154,8 +154,8 @@ never flattened/dropped/substituted).
   real-library tests, re-run on the final M6-5 0.3.0 candidate DLL
   (`73d1fc4c…`, c2; earlier `323c91ff…`, c1) with 126/126 pass. Pre-existing
   editing tests stay in the other `test/*.dart`.
-* The M6 acceptance corpus and independent references live outside the product
-  repository (internal evidence). The Dart cross-language comparison in M6-0
+* The M6 acceptance corpus and independent references are maintained outside the product
+  repository. The Dart cross-language comparison in M6-0
   covered the PNG/JPEG/GIF/APNG/WebP/TIFF rows above; M6-1 re-runs the corpus
   through `probe`/`openInput`/`frameInfo`/`thumbnail` against the handed-over
   DLL named in the M6-1 Dart report. GIF was alpha-flattened in the M6-0
