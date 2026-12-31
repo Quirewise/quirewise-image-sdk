@@ -73,7 +73,7 @@
     },
     {
       "name": "quirewise-png",
-      "commit": "5b3f5842ee16d8663d4828731445c9951c340df9"
+      "commit": "7a82d9737ec37ebb27eb7990773ee4b77c71a79d"
     },
     {
       "name": "quirewise-tiff",
@@ -85,7 +85,7 @@
     },
     {
       "name": "quirewise-vision",
-      "commit": "6bb92110d7b045236f50c69e4c85778755f18af1"
+      "commit": "173cf2df7ffce39729b5f3c1a3ef82e2cd180252"
     },
     {
       "name": "quirewise-webp",

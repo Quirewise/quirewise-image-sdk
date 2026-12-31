@@ -14,17 +14,23 @@ public commits used for the 0.5.0 release build.
 | `Quirewise::ImageIr` (optional target of the same Image package; requires `QUIREWISE_IMAGE_BUILD_IR_DIALECT=ON`) | `qwir_image_register_dialect()` and the `org.quirewise.image` v1 type declarations when saving/opening QWIR/QWB | yes (part of the Image package) | `libquirewise_image_ir.so` |
 | `Quirewise::Pixel` (`libraries/quirewise-pixel`, ABI 1) | Direct dependency in the link set; ABI 1 grayscale uses the same documented integer luma rule directly and references no Pixel symbol | yes | in link set; dropped from `DT_NEEDED` by `--as-needed` because unused |
 | `Quirewise::Ir` (`libraries/quirewise-ir`, prototype 0.1.0, ABI 1) | `QwirContext`/`QwirSnapshot`/transactions and the QWIR text + QWB binary codecs | yes | `libquirewise_ir.so` |
-| `Quirewise::Png`, `Quirewise::Jpeg` (`libquirewise_jpeg.so`) and other Image dependencies (Core, Types, Deflate, Lzma, Ccitt, Bzip2, Jp2, Tiff, Webp, Jxl, Heif, …) | Transitive dependencies of `Quirewise::Image`; PNG and JPEG codecs used by Image for our encode/decode | transitive only | loaded transitively through `libquirewise_image.so` |
+| `Quirewise::ImgProc` (`libraries/quirewise-imgproc`, 0.1.0, Apache-2.0) | Generic pixel transforms used by Image (including arbitrary-angle edit rotation); the SDK uses Image's public edit API, not ImgProc directly | transitive only | loaded through `libquirewise_image.so` |
+| `Quirewise::Vision` (`libraries/quirewise-vision`, 0.1.0, Apache-2.0) | Scan detection backend used by Image's scan session; the SDK does not call Vision directly | transitive only | loaded through `libquirewise_image.so` |
+| `Quirewise::Png`, `Quirewise::Jpeg` (`libquirewise_jpeg.so`) and other Image dependencies (Core, Types, Geometry, Color, Deflate, Lzma, Ccitt, Bzip2, Jp2, Tiff, Webp, Jxl, Heif, …) | Transitive dependencies of `Quirewise::Image`; PNG and JPEG codecs used by Image for our encode/decode | transitive only | loaded transitively through `libquirewise_image.so` |
 | PDF, PDF SDK, CLI (`quirewise-pdf`, `quirewise-pdf-sdk`, `quirewise-cli`) | none — no include, link dependency, runtime call or symbol | **no** | **not present** |
 
 Verification of the boundary (Linux shared build, ABI 1): `readelf -d
-libquirewise_image_sdk.so` shows exactly these `NEEDED` entries:
+libquirewise_image_sdk.so` shows direct `NEEDED` entries
 `libquirewise_image.so`, `libquirewise_image_ir.so`, `libquirewise_ir.so`,
-`libc.so.6`, `ld-linux-x86-64.so.2`. `nm -D --defined-only` lists exactly the
-116 public `qwi_*` symbols at 0.5.0; no upstream symbol is re-exported. There is no
-`pdf`, `qwv` or CLI dependency in the link line or `DT_NEEDED` list. The
-Dart binding depends only on the Dart package `ffi` at runtime (and `test`,
-`lints` for development); Flutter is not a dependency.
+`libm.so.6`, `libc.so.6` and the dynamic loader; Image may load ImgProc and
+Vision (and their dependencies) transitively. `nm -D --defined-only` on the
+SDK's own library lists exactly the 116 public `qwi_*` symbols at 0.5.0; no
+upstream symbol is re-exported by the SDK. The SDK adds no direct `pdf` or CLI
+dependency. Vision's scan symbols are distinct from the PDF SDK surface
+(its version helpers are `qwvis_version_string`/`qwvis_abi_version`), and its
+exported symbol set does not otherwise overlap PDF Native. The Dart binding
+depends only on the Dart package `ffi` at runtime (and `test`, `lints` for
+development); Flutter is not a dependency.
 
 The native public header includes no upstream header: it uses only
 `<stddef.h>` and `<stdint.h>`. The native CMake configure requires a
@@ -42,6 +48,8 @@ they are not a legal opinion.
 | `libraries/quirewise-image` (Image, 0.10.0) | `LICENSE`: Apache-2.0 ("Copyright (c) 2026 Quirewise contributors"). The optional `ImageIr` target is source added in the same repository (`include/quirewise/image/image_ir.h`, `src/ir/image_ir.c`) and is covered by that repository's Apache-2.0 `LICENSE`. |
 | `libraries/quirewise-pixel` (Pixel 1.0.0, ABI 1) | `LICENSE`: Apache-2.0. |
 | `libraries/quirewise-png` | `LICENSE`: Apache-2.0. |
+| `libraries/quirewise-imgproc`, `quirewise-vision` (both 0.1.0) | `LICENSE`: Apache-2.0. |
+| `libraries/quirewise-geometry`, `quirewise-color` | `LICENSE`: Apache-2.0. |
 | `libraries/quirewise-core`, `quirewise-types`, `quirewise-deflate` (inspected transitive packages) | Each has an Apache-2.0 `LICENSE`. |
 | `libraries/quirewise-ir` (IR prototype 0.1.0, ABI 1) | `LICENSE`: Apache-2.0 ("Copyright (c) 2026 Quirewise contributors"). Its prototype status and unverified platform matrix remain as documented. |
 
