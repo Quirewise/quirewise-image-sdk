@@ -737,9 +737,12 @@ the `rgba` getter throws `StateError`, metadata getters stay readable and
 released exactly once. The release entry point does not depend on the native
 context, so a delivered result may still be read and disposed after the
 session is closed. The path requires a library exporting
-`qwi_job_result_owned`/`qwi_raster_data`/`qwi_raster_release`; with an older
-library `submitOwned` fails with `ImageFailure.unsupported` detail
-`view.result.owned_unavailable` while `submit`/`render` keep working.
+`qwi_job_result_owned`/`qwi_raster_data`/`qwi_raster_release`; with a
+pre-owned library that exports the complete required ABI 1 set but lacks those
+three symbols, `submitOwned` fails with `ImageFailure.unsupported` detail
+`view.result.owned_unavailable` while `submit`/`render` keep working. The
+published 0.4.0 native library is rejected earlier at load because it lacks
+the required `rotate_angle` exports.
 
 ```dart
 final BrowseOwnedJob ownedJob = await view.submitOwned(request);

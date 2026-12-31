@@ -263,11 +263,14 @@ and `qwi_raster_release` (no new capability id; the table stays at 52, and
 does not increment `dartCopyBytes`/`dartCopyCount`; `dispose()` is idempotent
 and a `Finalizer` on the view releases the raster as a fallback.  After
 `dispose()` `rgba` throws `StateError`.  `session.close()` fails pending owned
-jobs as cancelled.  Older libraries without the three symbols keep the legacy
-copy path; `submitOwned` then fails with `ImageFailure.unsupported` /
-`view.result.owned_unavailable`.  `owned_view_test.dart` covers pixels, copy
-counters, dispose/stale/close/Finalizer; `owned_legacy_library_test.dart`
-(`QWI_LEGACY_LIBRARY`) covers the old-library fallback.
+jobs as cancelled. An older library that exports the complete required ABI 1
+symbol set but lacks the three owned symbols keeps the legacy copy path;
+`submitOwned` then fails with `ImageFailure.unsupported` /
+`view.result.owned_unavailable`. The published 0.4.0 native library lacks the
+required `rotate_angle` exports and is rejected by the 0.5.0 loader as
+incomplete before its copy path is used. `owned_view_test.dart` covers pixels,
+copy counters, dispose/stale/close/Finalizer; `owned_legacy_library_test.dart`
+(`QWI_LEGACY_LIBRARY`) covers the pre-owned compatible-library fallback.
 
 ## Capability id syntax check
 
