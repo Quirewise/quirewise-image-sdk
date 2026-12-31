@@ -636,6 +636,14 @@ QwiStatus qwi_job_result(QwiJob *job, QwiBuffer **out_buffer, QwiViewResult *out
         return qwi__fail(failed, category, detail[0] != '\0' ? detail : "job.failed", "%s",
                          message[0] != '\0' ? message : "the job failed");
     }
+    if (resolved->result_taken != 0u) {
+        qwi__sync_unlock(resolved->context);
+        if (out_result != NULL) {
+            memset(out_result, 0, sizeof(*out_result));
+        }
+        return qwi__fail(QWI_E_STATE, QWI_ERROR_STATE, "job.result_taken",
+                         "the job result was already taken as an owned raster");
+    }
     /* SUCCEEDED: generation check + output copy.  Every job_result returns a
      * fresh copy; those bytes are session memory and are admitted before the
      * copy is allocated.  If the budget is full, pressure (stop prefetch,
@@ -714,6 +722,10 @@ QwiStatus qwi_job_result(QwiJob *job, QwiBuffer **out_buffer, QwiViewResult *out
             return qwi__last_status();
         }
         qwi__acct_counter(resolved->context, QWI_ACCT_CTR_COPY, 1u);
+        /* A legacy copy was delivered: the owned path must not take over the
+         * job result afterwards.  Legacy qwi_job_result stays repeatable as
+         * before (every call returns a fresh copy). */
+        resolved->result_copied = 1u;
         *out_buffer = buffer;
         break;
     }
@@ -724,6 +736,194 @@ QwiStatus qwi_job_result(QwiJob *job, QwiBuffer **out_buffer, QwiViewResult *out
         out_result->version = (uint32_t)QWI_BROWSE_API_VERSION;
     }
     return QWI_OK;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Owned raster delivery (additive, ABI 1)                                   */
+/* ------------------------------------------------------------------------- */
+
+struct QwiOwnedRaster {
+    uint8_t *data;
+    size_t size;
+    uint32_t format;
+    uint32_t width;
+    uint32_t height;
+    void (*release_fn)(void *);
+    void *release_arg;
+};
+
+QwiStatus qwi_job_result_owned(QwiJob *job, QwiOwnedRaster **out_raster,
+                               QwiViewResult *out_result)
+{
+    QwiJobObj *resolved;
+    QwiViewResult info;
+    QwiBufferObj *buffer_obj = NULL;
+    QwiOwnedRaster *raster = NULL;
+    QwiBuffer *buffer_handle = NULL;
+    uint64_t generation_now;
+    size_t bytes;
+
+    qwi__error_reset("qwi_job_result_owned");
+    if (out_raster == NULL) {
+        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "argument.null",
+                         "qwi_job_result_owned requires a non-NULL out_raster");
+    }
+    *out_raster = NULL;
+    if (out_result != NULL) {
+        if (out_result->struct_size != (uint32_t)sizeof(*out_result)) {
+            memset(out_result, 0, sizeof(*out_result));
+            return qwi__fail(QWI_E_ABI, QWI_ERROR_INCOMPATIBLE_LIBRARY, "browse.struct_size",
+                             "QwiViewResult struct_size is %u, library expects %u",
+                             (unsigned)out_result->struct_size, (unsigned)sizeof(*out_result));
+        }
+        if (out_result->version != (uint32_t)QWI_BROWSE_API_VERSION) {
+            memset(out_result, 0, sizeof(*out_result));
+            return qwi__fail(QWI_E_ABI, QWI_ERROR_INCOMPATIBLE_LIBRARY, "browse.version",
+                             "QwiViewResult version is %u, library expects %u",
+                             (unsigned)out_result->version,
+                             (unsigned)QWI_BROWSE_API_VERSION);
+        }
+    }
+    resolved = (QwiJobObj *)qwi__resolve_handle(job, QWI_HANDLE_JOB);
+    if (resolved == NULL) {
+        if (out_result != NULL) {
+            memset(out_result, 0, sizeof(*out_result));
+        }
+        return qwi__last_status();
+    }
+    qwi__sync_lock(resolved->context);
+    if (!qwi_job_is_terminal(resolved->state)) {
+        qwi__sync_unlock(resolved->context);
+        if (out_result != NULL) {
+            memset(out_result, 0, sizeof(*out_result));
+        }
+        return qwi__fail(QWI_E_STATE, QWI_ERROR_STATE, "job.not_ready",
+                         "the job is still queued or running");
+    }
+    if (resolved->state == (uint32_t)QWI_JOB_CANCELLED) {
+        qwi__sync_unlock(resolved->context);
+        if (out_result != NULL) {
+            memset(out_result, 0, sizeof(*out_result));
+        }
+        return qwi__fail(QWI_E_CANCELLED, QWI_ERROR_CANCELLED, "job.cancelled",
+                         "the job was cancelled");
+    }
+    if (resolved->state == (uint32_t)QWI_JOB_FAILED) {
+        QwiStatus failed = resolved->error_status != QWI_OK ? resolved->error_status
+                                                             : resolved->status;
+        QwiErrorCategory category = resolved->error_category;
+        char detail[QWI_ERROR_DETAIL_MAX];
+        char message[QWI_ERROR_MESSAGE_MAX];
+        detail[0] = '\0';
+        message[0] = '\0';
+        strncpy(detail, resolved->error_detail, sizeof(detail) - 1u);
+        detail[sizeof(detail) - 1u] = '\0';
+        strncpy(message, resolved->error_message, sizeof(message) - 1u);
+        message[sizeof(message) - 1u] = '\0';
+        qwi__sync_unlock(resolved->context);
+        if (out_result != NULL) {
+            memset(out_result, 0, sizeof(*out_result));
+        }
+        return qwi__fail(failed, category, detail[0] != '\0' ? detail : "job.failed", "%s",
+                         message[0] != '\0' ? message : "the job failed");
+    }
+    if (resolved->result_taken != 0u || resolved->result_copied != 0u) {
+        qwi__sync_unlock(resolved->context);
+        if (out_result != NULL) {
+            memset(out_result, 0, sizeof(*out_result));
+        }
+        return qwi__fail(QWI_E_STATE, QWI_ERROR_STATE, "job.result_taken",
+                         "the job result was already delivered (owned raster or legacy copy)");
+    }
+    generation_now = qwi__atomic_load64(&resolved->view->generation);
+    if (resolved->generation != generation_now) {
+        qwi__sync_unlock(resolved->context);
+        if (out_result != NULL) {
+            memset(out_result, 0, sizeof(*out_result));
+        }
+        return qwi__fail(QWI_E_STALE, QWI_ERROR_STATE, "job.stale",
+                         "the job result was superseded by a newer request on this view");
+    }
+    info = resolved->result_info;
+    bytes = (size_t)info.output_bytes;
+    buffer_handle = resolved->result_buffer;
+    if (buffer_handle == NULL) {
+        qwi__sync_unlock(resolved->context);
+        if (out_result != NULL) {
+            memset(out_result, 0, sizeof(*out_result));
+        }
+        return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                         "the job result buffer is missing");
+    }
+    buffer_obj = (QwiBufferObj *)qwi__resolve_handle(buffer_handle, QWI_HANDLE_BUFFER);
+    if (buffer_obj == NULL || buffer_obj->data == NULL || buffer_obj->size < bytes) {
+        qwi__sync_unlock(resolved->context);
+        if (out_result != NULL) {
+            memset(out_result, 0, sizeof(*out_result));
+        }
+        return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                         "the job result buffer is missing");
+    }
+    raster = (QwiOwnedRaster *)malloc(sizeof(*raster));
+    if (raster == NULL) {
+        qwi__sync_unlock(resolved->context);
+        if (out_result != NULL) {
+            memset(out_result, 0, sizeof(*out_result));
+        }
+        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                         "out of memory allocating the owned raster");
+    }
+    raster->data = buffer_obj->data;
+    raster->size = buffer_obj->size;
+    raster->format = buffer_obj->format;
+    raster->width = buffer_obj->width;
+    raster->height = buffer_obj->height;
+    raster->release_fn = buffer_obj->release_fn;
+    raster->release_arg = buffer_obj->release_arg;
+    /* Ownership of the pixels leaves the session output accounting. */
+    if (resolved->context->magic == QWI_CONTEXT_MAGIC) {
+        qwi__memory_free(resolved->context, QWI_ACCT_OUTPUT, (uint64_t)buffer_obj->size);
+    }
+    buffer_obj->data = NULL;
+    buffer_obj->size = 0u;
+    buffer_obj->format = 0u;
+    buffer_obj->release_fn = NULL;
+    buffer_obj->release_arg = NULL;
+    resolved->result_buffer = NULL;
+    resolved->result_taken = 1u;
+    qwi__sync_unlock(resolved->context);
+    qwi__release_handle(buffer_handle, QWI_HANDLE_BUFFER);
+    if (out_result != NULL) {
+        memset(out_result, 0, sizeof(*out_result));
+        *out_result = info;
+        out_result->struct_size = (uint32_t)sizeof(*out_result);
+        out_result->version = (uint32_t)QWI_BROWSE_API_VERSION;
+    }
+    *out_raster = raster;
+    return QWI_OK;
+}
+
+const uint8_t *qwi_raster_data(const QwiOwnedRaster *raster, size_t *out_size)
+{
+    qwi__error_reset("qwi_raster_data");
+    if (raster == NULL || out_size == NULL) {
+        (void)qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "argument.null",
+                        "qwi_raster_data requires a non-NULL raster and out_size");
+        return NULL;
+    }
+    *out_size = raster->size;
+    return raster->data;
+}
+
+void qwi_raster_release(QwiOwnedRaster *raster)
+{
+    if (raster == NULL) {
+        return;
+    }
+    if (raster->release_fn != NULL) {
+        raster->release_fn(raster->release_arg);
+    }
+    free(raster);
 }
 
 QwiStatus qwi_context_accounting(const QwiContext *context, QwiAccounting *out_accounting)

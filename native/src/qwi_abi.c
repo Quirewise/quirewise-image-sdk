@@ -139,6 +139,20 @@ static const QwiCapability qwi_capability_table[] = {
       "qwi_context_shutdown: refuses all new work (context.closed), cancels and drains jobs up to a timeout; repeatable" },
     { "timeline",
       "qwi_timeline_create/release/info/frame/at/seek_index: host-clocked animation timing plan for APNG/GIF/animated WebP (frame delays, loop wrap, finite boundary errors, cover-excluded animation indexes with view_frame_index mapping)" },
+    { "png16.decode",
+      "qwi_pixels16_decode/probe: native 16-bit PNG decode (GRAY16/GRAY_ALPHA32/RGB48/RGBA64, host-endian uint16 samples); never rounded; non-16-bit input is QWI_E_UNSUPPORTED" },
+    { "png16.encode",
+      "qwi_pixels16_encode: encode a native 16-bit raster as a 16-bit PNG with exact sample round-trip" },
+    { "png16.edit",
+      "qwi_pixels16_edit_*: lossless 16-bit rotate/crop edit session with undo, retained original PNG and 16-bit PNG re-encode (no resampling)" },
+    { "loss.decode_report",
+      "qwi_decode_loss: legacy 8-bit decode plus explicit report of 16-to-8 rounding and unexposed ancillary metadata" },
+    { "metadata.read",
+      "qwi_metadata_open/info/icc_profile: PNG metadata and colour chunk validation, summary and ICC profile bytes (no colour transform)" },
+    { "metadata.edit",
+      "qwi_metadata_remove/embed: removal requires explicit loss authorization; embed preserves chunk payload bytes and requires the unsafe-copy flag for unsafe chunks" },
+    { "apng.write",
+      "qwi_apng_encode: APNG write with Image scheduling and PNG-owned acTL/fcTL/fdAT rules for 8-bit and 16-bit colour types 0/2/4/6" },
     { NULL, NULL }
 };
 

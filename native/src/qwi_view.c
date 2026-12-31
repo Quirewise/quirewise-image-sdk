@@ -183,7 +183,13 @@ static void qwi_view_stream_request(const QwiViewPlan *plan, const QwiViewReques
     memset(out, 0, sizeof(*out));
     out->struct_size = sizeof(*out);
     out->frame_index = plan->image_frame_index;
-    out->orientation = (uint32_t)QWIMAGE_ORIENTATION_POLICY_RAW;
+    /* Request display-oriented pixels when the view applies orientation; Image
+     * maps display windows/scaled origins to stored stream tiles and returns
+     * upright RGBA (R1 oriented >300 MiB JPEG/TIFF).  Explicit RAW/stored views
+     * keep the historical stored-coordinate request. */
+    out->orientation = plan->apply_orientation
+                           ? (uint32_t)QWIMAGE_ORIENTATION_POLICY_AUTO
+                           : (uint32_t)QWIMAGE_ORIENTATION_POLICY_RAW;
     out->out_width = plan->tile_w;
     out->out_height = plan->tile_h;
     out->cancel = cancel;

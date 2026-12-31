@@ -292,6 +292,108 @@ static void test_view_argument_validation(void)
 /* orientation: whole vs tiled, APPLY vs STORED, M6-1 reference               */
 /* ------------------------------------------------------------------------- */
 
+static void ref_exif_orientation(const uint8_t *stored, uint32_t stored_w,
+                                 uint32_t stored_h, uint32_t orientation,
+                                 uint8_t *out, uint32_t *display_w,
+                                 uint32_t *display_h)
+{
+    uint32_t dw = orientation >= 5u ? stored_h : stored_w;
+    uint32_t dh = orientation >= 5u ? stored_w : stored_h;
+    uint32_t xd;
+    uint32_t yd;
+    for (yd = 0u; yd < dh; ++yd) {
+        for (xd = 0u; xd < dw; ++xd) {
+            uint32_t xs = xd;
+            uint32_t ys = yd;
+            switch (orientation) {
+            case 2u: xs = stored_w - 1u - xd; ys = yd; break;
+            case 3u: xs = stored_w - 1u - xd; ys = stored_h - 1u - yd; break;
+            case 4u: xs = xd; ys = stored_h - 1u - yd; break;
+            case 5u: xs = yd; ys = xd; break;
+            case 6u: xs = yd; ys = stored_h - 1u - xd; break;
+            case 7u: xs = stored_w - 1u - yd; ys = stored_h - 1u - xd; break;
+            case 8u: xs = stored_w - 1u - yd; ys = xd; break;
+            default: break;
+            }
+            memcpy(out + ((size_t)yd * dw + xd) * 4u,
+                   stored + ((size_t)ys * stored_w + xs) * 4u, 4u);
+        }
+    }
+    *display_w = dw;
+    *display_h = dh;
+}
+
+/* A1-COORD: compare APPLY against the independent EXIF orientation map
+ * applied to the stored raster, including the TIFF orientation fixture. */
+static void test_orientation_mapping_independent(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t orientation;
+    } cases[] = {
+        {"jpg/orient1-32x20.jpg", 1u},
+        {"jpg/orient2-32x20.jpg", 2u},
+        {"jpg/orient3-32x20.jpg", 3u},
+        {"jpg/orient4-32x20.jpg", 4u},
+        {"jpg/orient5-32x20.jpg", 5u},
+        {"jpg/orient6-32x20.jpg", 6u},
+        {"jpg/orient7-32x20.jpg", 7u},
+        {"jpg/orient8-32x20.jpg", 8u},
+        {"tiff/orient6-24x16.tif", 6u}
+    };
+    QwiContext *context = new_context();
+    size_t c;
+    for (c = 0u; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+        size_t size = 0u;
+        uint8_t *bytes = load_corpus(cases[c].name, &size);
+        QwiSource *source = NULL;
+        QwiSourceInfo si;
+        uint8_t *stored;
+        uint8_t *applied;
+        uint8_t *expected;
+        uint32_t sw = 0u, sh = 0u, dw = 0u, dh = 0u;
+        uint32_t eds = 0u, edh = 0u;
+        size_t stored_size = 0u, applied_size = 0u;
+
+        CHECK(bytes != NULL && size != 0u);
+        CHECK_OK(qwi_source_open_bytes(context, bytes, size, NULL, &source));
+        memset(&si, 0, sizeof(si));
+        si.struct_size = (uint32_t)sizeof(si);
+        si.version = (uint32_t)QWI_BROWSE_API_VERSION;
+        CHECK_OK(qwi_source_info(source, &si));
+        CHECK(si.orientation == cases[c].orientation);
+        stored = thumbnail_copy(source, 0u, 1024u, 1024u,
+                                (uint32_t)QWI_ORIENTATION_STORED, &sw, &sh,
+                                &stored_size, NULL);
+        CHECK(stored != NULL);
+        expected = (uint8_t *)malloc(stored_size);
+        CHECK(expected != NULL);
+        if ((si.flags & (uint32_t)QWI_SOURCE_FLAG_ORIENTATION_APPLIED) != 0u) {
+            memcpy(expected, stored, stored_size);
+            dw = sw;
+            dh = sh;
+        } else {
+            ref_exif_orientation(stored, sw, sh, cases[c].orientation, expected,
+                                 &dw, &dh);
+        }
+        applied = thumbnail_copy(source, 0u, dw, dh,
+                                 (uint32_t)QWI_ORIENTATION_APPLY, &eds, &edh,
+                                 &applied_size, NULL);
+        CHECK(applied != NULL);
+        CHECK(eds == dw && edh == dh);
+        CHECK(applied_size == (size_t)dw * dh * 4u);
+        CHECK(si.display_width == dw && si.display_height == dh);
+        CHECK(applied != NULL && expected != NULL &&
+              memcmp(applied, expected, applied_size) == 0);
+        free(applied);
+        free(expected);
+        free(stored);
+        qwi_source_release(source);
+        free(bytes);
+    }
+    qwi_context_release(context);
+}
+
 static void test_orientation_views(void)
 {
     QwiContext *context = new_context();
@@ -452,6 +554,107 @@ static void test_scales(void)
     qwi_view_release(view);
     qwi_source_release(source);
     free(bytes);
+    qwi_context_release(context);
+}
+
+/* M7 §3.4 regression: the full-frame fallback mapping for interlaced PNG and
+ * oriented JPEG/TIFF must use the rounded scaled dimensions as denominators.
+ * Fixtures are the small synthetic inputs from the locked Image test data. */
+static void test_fallback_noninteger_scales(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t display_w;
+        uint32_t display_h;
+        uint32_t orientation;
+    } cases[] = {
+        {"png/interlaced-24x16.png", 24u, 16u, 0u},
+        {"jpg/orient6-32x20.jpg", 20u, 32u, 6u},
+        {"tiff/orient6-24x16.tif", 16u, 24u, 6u}
+    };
+    static const struct {
+        uint32_t num;
+        uint32_t den;
+    } scales[30] = {
+        {1u, 2u}, {1u, 3u}, {1u, 4u}, {1u, 5u}, {1u, 6u}, {1u, 7u},
+        {1u, 8u}, {2u, 3u}, {2u, 5u}, {2u, 7u}, {3u, 4u}, {3u, 5u},
+        {3u, 7u}, {3u, 8u}, {4u, 5u}, {4u, 7u}, {4u, 9u}, {5u, 6u},
+        {5u, 7u}, {5u, 8u}, {5u, 9u}, {6u, 7u}, {7u, 8u}, {7u, 9u},
+        {8u, 9u}, {5u, 12u}, {7u, 10u}, {9u, 10u}, {11u, 13u}, {13u, 17u}
+    };
+    QwiContext *context = new_context();
+    size_t c;
+    size_t k;
+
+    for (c = 0u; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+        size_t size = 0u;
+        uint8_t *bytes = load_corpus(cases[c].name, &size);
+        QwiSource *source = NULL;
+        QwiSourceInfo si;
+        QwiView *view = NULL;
+        uint32_t ref_w = 0u;
+        uint32_t ref_h = 0u;
+        size_t ref_size = 0u;
+        uint8_t *raster;
+
+        CHECK(bytes != NULL && size != 0u);
+        CHECK_OK(qwi_source_open_bytes(context, bytes, size, NULL, &source));
+        memset(&si, 0, sizeof(si));
+        si.struct_size = (uint32_t)sizeof(si);
+        si.version = (uint32_t)QWI_BROWSE_API_VERSION;
+        CHECK_OK(qwi_source_info(source, &si));
+        CHECK(si.orientation == cases[c].orientation);
+        CHECK(si.display_width == cases[c].display_w);
+        CHECK(si.display_height == cases[c].display_h);
+        CHECK_OK(qwi_view_create(context, source, NULL, &view));
+        raster = thumbnail_copy(source, 0u, cases[c].display_w, cases[c].display_h,
+                                (uint32_t)QWI_ORIENTATION_APPLY, &ref_w, &ref_h,
+                                &ref_size, NULL);
+        CHECK(raster != NULL);
+        CHECK(ref_w == cases[c].display_w && ref_h == cases[c].display_h);
+        CHECK(ref_size == (size_t)ref_w * ref_h * 4u);
+
+        for (k = 0u; k < sizeof(scales) / sizeof(scales[0]); ++k) {
+            uint32_t sw = (uint32_t)ref_scaled(cases[c].display_w, scales[k].num,
+                                               scales[k].den);
+            uint32_t sh = (uint32_t)ref_scaled(cases[c].display_h, scales[k].num,
+                                               scales[k].den);
+            QwiViewRequest req = base_request(sw, sh);
+            QwiViewResult res;
+            QwiViewPath path = QWI_VIEW_PATH_INIT;
+            size_t out_size = 0u;
+            uint8_t *out;
+            uint8_t *expected = (uint8_t *)malloc((size_t)sw * sh * 4u);
+
+            req.scale_num = scales[k].num;
+            req.scale_den = scales[k].den;
+            CHECK_OK(qwi_view_path(view, &req, &path));
+            /* Byte sources keep the bounded full-frame fallback path.  Native
+             * Adam7 streaming is reader-backed and is exercised by the A3
+             * external Image/PNG probe, not by this byte-source test. */
+            CHECK(path.fallback != 0u);
+            out = render_whole(view, req, &res, &out_size);
+            CHECK(out != NULL);
+            CHECK(res.width == sw && res.height == sh);
+            CHECK(out_size == (size_t)sw * sh * 4u);
+            CHECK((res.flags & (uint32_t)QWI_VIEW_FLAG_SCALED) != 0u);
+            CHECK((res.flags & (uint32_t)QWI_VIEW_FLAG_POST_CROP) != 0u);
+            if ((si.flags & (uint32_t)QWI_SOURCE_FLAG_ORIENTATION_WILL_APPLY) != 0u) {
+                CHECK((res.flags & (uint32_t)QWI_VIEW_FLAG_ORIENTATION_APPLIED) != 0u);
+            }
+            if (expected != NULL && out != NULL) {
+                ref_tile(raster, ref_w, ref_h, &req, sw, sh, expected);
+                CHECK(memcmp(expected, out, out_size) == 0);
+            }
+            free(expected);
+            free(out);
+            check_view_tiles(view, req, sw > 4u ? 4u : sw, sh > 3u ? 3u : sh);
+        }
+        free(raster);
+        qwi_view_release(view);
+        qwi_source_release(source);
+        free(bytes);
+    }
     qwi_context_release(context);
 }
 
@@ -1187,7 +1390,9 @@ int main(void)
 {
     test_view_argument_validation();
     test_orientation_views();
+    test_orientation_mapping_independent();
     test_scales();
+    test_fallback_noninteger_scales();
     test_origins();
     test_extreme_scales();
     test_alpha_png_tiles();

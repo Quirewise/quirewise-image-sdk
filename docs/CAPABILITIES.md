@@ -1,4 +1,4 @@
-# Capabilities (native ABI 1, including unreleased preview support)
+# Capabilities (native ABI 1)
 
 This table is authoritative for what the product actually supports. The
 static table returned by `qwi_capabilities()` lists exactly the implemented and
@@ -200,9 +200,14 @@ rejected by context creation.  M3 transforms and JPEG use the same limits:
   types).
 * QWIR text prototype `0.1` and QWB binary prototype `0.1` produced by the
   linked Quirewise IR 0.1.0; prototypes, not frozen standards.
-* Product/native release `0.4.0` (M6 read-only browse; M2 0.1.0, M3 0.2.0) with ABI major `1`
-  (appended symbols/status/buffer format/structures only); Dart package `quirewise_image` `0.4.0`.
-  The SDK exposes 91 symbols and 45 capability IDs.
+* Product/native release `0.5.0` with ABI major `1` (appended
+  symbols/status/buffer format/structures only); Dart package
+  `quirewise_image` `0.5.0`.
+  The SDK exposes 116 symbols and 52 capability IDs.
+* Capability id syntax: lowercase ASCII letters/digits in non-empty segments
+  separated by `.` or `_` (no leading, trailing or doubled separator); e.g.
+  `thumbnail`, `view.path` and `loss.decode_report`.  The underscore in
+  `loss.decode_report` is part of the published M7 id and is not renamed.
 
 ## M6-1 browse additions (probe, source, frame facts, thumbnails)
 
@@ -498,14 +503,14 @@ legacy (cache NULL, revision 0).
   delay_ms/start_ms/view_frame_index (OOB -> frame.index).
 * **Reference readback (m64 tests).** Composed frames rendered through
   `qwi_view_render` with `QwiViewRequest.frame = view_frame_index` equal the
-  lead reference RGBA dumps for all APNG blend/dispose frames (5), cover +
+  reference RGBA dumps for all APNG blend/dispose frames (5), cover +
   cover animation frames (cover excluded from timeline, mapping +1 included),
   GIF dispose2 and optimized (4+4), WebP (4), and TIFF pages 0..2 via view
   (no timeline, `timeline.not_animated`).
 * **Not claimed:** timers, playback threads, audio, editing timelines,
   reverse seeking beyond frame starts, frame-index == time for static sources.
 
-## M7 additions (ABI major still 1; 45 capability ids, 91 exports)
+## M7 additions (ABI major still 1; 45 capability ids, 111 exports)
 
 M7 appends three symbols in the first milestone and three more file/reader
 symbols; the capability table appends `probe.locatable.file`, `reader.stats`,
@@ -526,9 +531,10 @@ Changed semantics (reported truthfully, never hidden):
   session (bounded checkpoint index, per-view serialisation) when the installed
   Image provides the plan/session surface; plan chooses native (path 2 or 3) or
   fallback.  Native paths set `QWI_VIEW_FLAG_NATIVE_REGION`; full-decode
-  fallbacks set `QWI_VIEW_FLAG_POST_CROP`.  Interlaced PNG, animated/multi-frame
-  layouts, orientation-required requests and unsupported formats are reported
-  as fallbacks (never a silent native claim); a fallback is admitted only when
+  fallbacks set `QWI_VIEW_FLAG_POST_CROP`.  Animated/multi-frame PNG layouts,
+  orientation-required requests and unsupported formats are reported as
+  fallbacks (never a silent native claim); static Adam7 interlaced PNG uses the
+  native sequential stream without a whole-frame raster; a fallback is admitted only when
   its whole requirement fits the session total (S-PNG324-class streams never
   fall back).  At 1:1 inside the source a source window is used for
   random-access codecs (BMP/TIFF); scaled requests use a rational origin.
@@ -553,8 +559,9 @@ Limits not claimed: colour management/ICC/gamma (codec RGBA8 only; ICC/gamma
 sources flagged `QWI_LIMIT_COLOUR_UNMANAGED`); >8-bit exact output (flagged
 `QWI_LIMIT_BIT_DEPTH_REDUCED`); a single output raster above 20,000,000
 pixels (ABI hard ceiling — split into viewports/tiles); progressive JPEG until
-its codec package reports a stream plan (currently fallback); interlaced PNG
-large sources may be refused when the full-decode fallback does not fit the
+its codec package reports a stream plan (currently fallback); static Adam7
+interlaced PNG streams natively, while animated PNG and other non-streaming
+layouts may still be refused when the full-decode fallback does not fit the
 session budget.
 
 ### M7.1 POSIX read-ahead (Linux)

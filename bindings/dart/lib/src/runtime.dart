@@ -5,7 +5,7 @@
 // the public Dart contract.  No native pointer is
 // exposed: callers work with Dart strings, records and Uint8List values only.
 //
-// Concurrency/lifetime notes (ABI 1, package 0.4.0):
+// Concurrency/lifetime notes (ABI 1, package 0.5.0):
 //   * The native calls run on the calling isolate and are wrapped in Future
 //     so callers can await them; they are not yet offloaded to a worker
 //     isolate.  Do not call methods of the same runtime concurrently from
@@ -25,6 +25,7 @@ import 'browse.dart';
 import 'constants.dart';
 import 'errors.dart';
 import 'ffi_bindings.dart';
+import 'owned.dart';
 import 'jobs.dart';
 import 'limits.dart';
 import 'timeline.dart';
@@ -218,6 +219,18 @@ abstract interface class ImageProject {
   /// (detail `rotate.quarters`).  Atomic and undoable like [crop].
   Future<void> rotate({required int quarterTurns});
 
+  /// Rotate the whole canvas clockwise by an arbitrary finite angle.
+  ///
+  /// Exact multiples of 90 degrees route to the lossless quarter-turn path
+  /// (0 mod 360 is a no-op without an undo revision); other angles resample
+  /// through Image/ImgProc with the symmetric bounding box, transparent
+  /// corners and rotated placement centres.  [sampleMode] is one of
+  /// [qwiRotateSampleNearest], [qwiRotateSampleBilinear] (default) or
+  /// [qwiRotateSampleArea].  Non-finite angles report
+  /// [ImageFailure.outOfRange] (detail `rotate.angle`); failures leave the
+  /// project, history and snapshots unchanged.
+  Future<void> rotateAngle({required double angleDegrees, int sampleMode = 2});
+
   /// Scale the whole canvas and every resource by the exact rational factor
   /// `numerator / denominator` (both positive; need not be reduced) with
   /// nearest-neighbour sampling.
@@ -339,6 +352,11 @@ class QuirewiseImageRuntime implements QuirewiseImage {
   QuirewiseImageRuntime._(this._native);
 
   final QuirewiseNativeLibrary _native;
+
+  /// Native library handle used by the additive precision/metadata/APNG
+  /// bindings (qwi_precision.h).  Not part of the public Dart value API.
+  QuirewiseNativeLibrary get nativeBindings => _native;
+
   final Set<_QwiImageProject> _projects = <_QwiImageProject>{};
   final Set<_QwiImageSnapshot> _snapshots = <_QwiImageSnapshot>{};
   final Set<ImageInput> _inputs = <ImageInput>{};
@@ -790,6 +808,12 @@ class _QwiImageProject implements ImageProject {
           'got $quarterTurns)');
     }
     _runtime._native.rotate(_native, quarterTurns);
+  }
+
+  @override
+  Future<void> rotateAngle({required double angleDegrees, int sampleMode = 2}) async {
+    _ensureUsable('project.rotateAngle');
+    _runtime._native.rotateAngle(_native, angleDegrees, sampleMode);
   }
 
   @override
@@ -1856,6 +1880,58 @@ final class ImageJob {
   ImageViewResult result() {
     _ensureUsable('job.result');
     return _runtime._native.jobResult(_native);
+  }
+
+  /// Fetches the result as an owned native raster without copying pixels into
+  /// the Dart heap (additive surface; requires a library exporting
+  /// `qwi_job_result_owned`).  Returns raw addresses and metadata; exactly one
+  /// owner must hand the raster address to `qwi_raster_release`
+  /// (see [OwnedImageViewResult] / [OwnedRasterReleaser]).
+  ({
+    int rasterAddress,
+    int dataAddress,
+    int size,
+    int width,
+    int height,
+    int frame,
+    int flags,
+    int generation,
+    int decodedBytes,
+    int workingBytes,
+    int outputBytes,
+    int cacheBytes,
+  }) resultOwnedAddress() {
+    _ensureUsable('job.resultOwned');
+    final ({
+      Pointer<QwiOwnedRaster> raster,
+      Pointer<Uint8> data,
+      int size,
+      ({
+        int width,
+        int height,
+        int frame,
+        int flags,
+        int generation,
+        int decodedBytes,
+        int workingBytes,
+        int outputBytes,
+        int cacheBytes
+      }) info
+    }) r = _runtime._native.jobResultOwned(_native);
+    return (
+      rasterAddress: r.raster.address,
+      dataAddress: r.data.address,
+      size: r.size,
+      width: r.info.width,
+      height: r.info.height,
+      frame: r.info.frame,
+      flags: r.info.flags,
+      generation: r.info.generation,
+      decodedBytes: r.info.decodedBytes,
+      workingBytes: r.info.workingBytes,
+      outputBytes: r.info.outputBytes,
+      cacheBytes: r.info.cacheBytes,
+    );
   }
 
   /// Requests cancellation.  Safe to call at any time; a finished job is not

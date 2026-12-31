@@ -239,3 +239,41 @@ Timeline rules (M6-4 header c2710cf):
   as in the browse/view tables; GIF transparency fix (M6-1b) and M6-3 TIFF
   ExtraSamples=2 straight-RGBA exactness still apply; ExtraSamples=1 stays
   an explicit limitation.
+
+## Additive precision, metadata and APNG bindings (src/precision.dart)
+
+QuirewisePrecision resolves the additive qwi_precision.h symbols from the
+same shared library the runtime already validated: probePixels16,
+decodePixels16, encodePixels16, decodeLoss, openMetadata
+(ImageMetadataHandle), createPixels16Edit (ImagePixels16Edit) and
+encodeApng. Capability ids added: png16.decode, png16.encode,
+png16.edit, loss.decode_report, metadata.read, metadata.edit,
+apng.write (52 ids total). precision_test.dart exercises the 16-bit round
+trip, the lossless edit session, the legacy down-conversion report, metadata
+removal/embed and 8/16-bit APNG write against the real shared library and the
+precision/ fixtures. No colour transform is applied; 16-bit editing is
+lossless rotate/crop/undo only.
+
+## Additive owned raster delivery (src/owned.dart)
+
+`BrowseView.submitOwned` / `BrowseOwnedJob` / `OwnedImageViewResult` expose
+the additive owned-raster symbols `qwi_job_result_owned`, `qwi_raster_data`
+and `qwi_raster_release` (no new capability id; the table stays at 52, and
+`QWI_ABI_VERSION` stays 1).  A delivered tile has a zero-copy `rgba` view and
+does not increment `dartCopyBytes`/`dartCopyCount`; `dispose()` is idempotent
+and a `Finalizer` on the view releases the raster as a fallback.  After
+`dispose()` `rgba` throws `StateError`.  `session.close()` fails pending owned
+jobs as cancelled.  Older libraries without the three symbols keep the legacy
+copy path; `submitOwned` then fails with `ImageFailure.unsupported` /
+`view.result.owned_unavailable`.  `owned_view_test.dart` covers pixels, copy
+counters, dispose/stale/close/Finalizer; `owned_legacy_library_test.dart`
+(`QWI_LEGACY_LIBRARY`) covers the old-library fallback.
+
+## Capability id syntax check
+
+The official Dart suite's `abi_test.dart` validates every advertised
+capability id against `^[a-z0-9]+([._][a-z0-9]+)*$`: lowercase ASCII
+letters/digits in non-empty segments separated by `.` or `_`, with no leading,
+trailing or doubled separator.  The M7 precision id `loss.decode_report`
+contains an underscore and remains unchanged (the published 52-id list,
+`qwi_abi.c` and A3 `FROZEN_CAPABILITY_IDS` are the authority).

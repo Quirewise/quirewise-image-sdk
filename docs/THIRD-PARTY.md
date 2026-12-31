@@ -3,6 +3,8 @@
 This product repository is Apache-2.0-licensed (see [LICENSE](../LICENSE)). It does
 **not** vendor its Quirewise dependencies: they are built and installed
 separately as CMake packages and linked at build time.
+[native/sources.lock.json](../native/sources.lock.json) records the exact
+public commits used for the 0.5.0 release build.
 
 ## Dependency boundary
 
@@ -19,7 +21,7 @@ Verification of the boundary (Linux shared build, ABI 1): `readelf -d
 libquirewise_image_sdk.so` shows exactly these `NEEDED` entries:
 `libquirewise_image.so`, `libquirewise_image_ir.so`, `libquirewise_ir.so`,
 `libc.so.6`, `ld-linux-x86-64.so.2`. `nm -D --defined-only` lists exactly the
-34 public `qwi_*` symbols; no upstream symbol is re-exported. There is no
+116 public `qwi_*` symbols at 0.5.0; no upstream symbol is re-exported. There is no
 `pdf`, `qwv` or CLI dependency in the link line or `DT_NEEDED` list. The
 Dart binding depends only on the Dart package `ffi` at runtime (and `test`,
 `lints` for development); Flutter is not a dependency.

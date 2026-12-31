@@ -29,7 +29,7 @@ final runtime = QuirewiseImageRuntime.load(
 );
 try {
   print(runtime.abiVersion);      // 1
-  print(runtime.versionString);   // e.g. 0.4.0
+  print(runtime.versionString);   // e.g. 0.5.0
   print(runtime.librarySha256);   // pin this value if you like
   print(runtime.capabilities);    // 40 ids; appended: probe.info, probe.locatable,
                                   // thumbnail, orientation.apply, format.capabilities,
@@ -700,11 +700,13 @@ What runs where:
   timer, so cancel/close control messages are handled while native worker
   threads decode. `session.drain(timeoutMs)` is a caller-side wait for zero
   outstanding jobs.
-* Pixel outputs are sent back as `TransferableTypedData` and materialised as
-  Dart-owned `Uint8List`. `session.dartCopyBytes` / `dartCopyCount` count
-  delivered pixel outputs; `dartInputBytes` counts encoded bytes sent to the
-  worker for probe/open. These Dart-side counters are **not** part of the
-  native accounting.
+* Pixel outputs of the legacy path are sent back as `TransferableTypedData`
+  and materialised as Dart-owned `Uint8List`. `session.dartCopyBytes` /
+  `dartCopyCount` count delivered pixel outputs of that path; `dartInputBytes`
+  counts encoded bytes sent to the worker for probe/open. These Dart-side
+  counters are **not** part of the native accounting. An owned submission
+  (`submitOwned`) sends only the native raster address, data address, size
+  and metadata; it does not increment the copy counters.
 
 Main caller API (all Future-returning): `probe(bytes)`,
 `formatCapabilities(format)`, `openInput(bytes) → BrowseInput`,
@@ -714,9 +716,40 @@ Main caller API (all Future-returning): `probe(bytes)`,
 `invalidateRevision(revision)`, `drain({timeoutMs})`, `close({timeoutMs})`.
 `BrowseInput`: `info`, `refreshInfo()`, `frameInfo(index)`,
 `thumbnail(...)`, `close()`. `BrowseView`: `estimate(req)`,
-`submit(req, {prefetch = false}) → BrowseJob`, `render(req)`, `close()`.
+`submit(req, {prefetch = false}) → BrowseJob`,
+`submitOwned(req, {prefetch = false}) → BrowseOwnedJob`, `render(req)`,
+`close()`.
 `BrowseJob`: `result` Future, `cancel()`, `poll()`, `terminalState`,
 `prefetch`, `seq`, `id`.
+`BrowseOwnedJob`: `result` Future of `OwnedImageViewResult`, `cancel()`,
+`poll()`, `terminalState`.
+
+### Owned raster results (zero-copy)
+
+`BrowseOwnedJob.result` completes with an `OwnedImageViewResult` whose RGBA8
+pixels stay in native memory; `rgba` is a zero-copy `Uint8List` view and the
+Dart copy counters do not move. Call `dispose()` once done: it is idempotent
+and releases the native raster; a `Finalizer` attached to the `rgba` view is
+the fallback when the wrapper and view become unreachable. After `dispose()`
+the `rgba` getter throws `StateError`, metadata getters stay readable and
+`rasterAddress` is 0. `session.close()` fails still-pending owned jobs with
+`ImageFailure.cancelled`; stale/superseded/closed/discarded results are
+released exactly once. The release entry point does not depend on the native
+context, so a delivered result may still be read and disposed after the
+session is closed. The path requires a library exporting
+`qwi_job_result_owned`/`qwi_raster_data`/`qwi_raster_release`; with an older
+library `submitOwned` fails with `ImageFailure.unsupported` detail
+`view.result.owned_unavailable` while `submit`/`render` keep working.
+
+```dart
+final BrowseOwnedJob ownedJob = await view.submitOwned(request);
+final OwnedImageViewResult r = await ownedJob.result;
+try {
+  hash(r.rgba);                 // zero-copy native pixels
+} finally {
+  r.dispose();                  // release once; idempotent
+}
+```
 
 ### Generation and newest-wins (stale suppression)
 

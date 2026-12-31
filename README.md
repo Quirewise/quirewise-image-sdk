@@ -10,9 +10,25 @@ import/export (explicit opaque-only rule), right-angle rotation, cropping,
 rational nearest-neighbour scaling, and loss/metadata/orientation/opacity
 diagnostics.
 
-Version **0.4.0** adds positional file reads, indexed PNG browsing, streaming regions,
-session memory budgets and cancellation. ABI 1 now exposes 91 symbols and 45 capability IDs.
+Version **0.5.0** is the current additive release on ABI 1. It adds native
+16-bit precision raster and edit APIs, PNG metadata/colour and APNG write,
+arbitrary-angle rotation, Image-owned project state, and zero-copy owned job
+results. The native library and Dart binding expose 116 symbols and 52
+capability IDs.
+
+Version **0.4.0** added positional file reads, indexed PNG browsing, streaming
+regions, session memory budgets and cancellation.
+
+The additive precision surface (`qwi_precision.h`, 20 exports, 7 capability IDs)
+adds a native 16-bit raster (`qwi_pixels16_*`), a lossless 16-bit edit session
+(`qwi_pixels16_edit_*`), an explicit legacy-decode loss report
+(`qwi_decode_loss`), PNG metadata/colour read-remove-embed (`qwi_metadata_*`)
+and APNG write (`qwi_apng_encode`) for 8-bit and 16-bit animations. See
+[docs/PRECISION.md](docs/PRECISION.md).
+
 See [the changelog](CHANGELOG.md) for format limits and fallback behavior.
+The public dependency commits used for the 0.5.0 release are recorded in
+[native/sources.lock.json](native/sources.lock.json).
 
 Version **0.3.0** was the **M6 read-only browse** release on ABI 1: source
 probing and frame facts, thumbnails, viewport rendering with estimate and
@@ -163,10 +179,18 @@ Dart test setup are in [docs/BUILDING.md](docs/BUILDING.md).
 
 The public header is [`native/include/quirewise/image_sdk/qwi.h`](native/include/quirewise/image_sdk/qwi.h);
 the complete reference is [docs/API.md](docs/API.md). All public symbols use
-the `qwi_` prefix (34 exports in ABI 1; 29 from M2 plus `qwi_crop`,
-`qwi_rotate`, `qwi_scale`, `qwi_snapshot_diagnostics`,
-`qwi_encode_diagnostics`). There is no global state other than a
+the `qwi_` prefix (116 exports in 0.5.0; ABI major 1). There is no global state other than a
 per-thread error record; every handle belongs to one context.
+
+Project/edit state (canvas, resources, placements, paint order, shared
+resource references, snapshots, undo and atomic commit) is owned by
+`Quirewise::Image` (`quirewise/image/edit.h`); the SDK's project and snapshot
+handles hold Image handles and delegate edits, rendering, encoding and IR
+save/load to that state.  The public `qwi_*` contract is unchanged.
+Arbitrary-angle rotation is available through `qwi_rotate_angle()`; the old
+`qwi_rotate()` remains exactly 1/2/3 quarter turns.
+The Dart binding exposes the same entry as
+`ImageProject.rotateAngle(angleDegrees:, sampleMode:)`.
 
 ```c
 #include <quirewise/image_sdk/qwi.h>
@@ -316,7 +340,7 @@ library (set `QWI_LIBRARY`; see [docs/BUILDING.md](docs/BUILDING.md) and
 
 ## Tests
 
-* **Native C tests** (`tests/native/`, built by CMake, run with CTest): thirteen
+* **Native C tests** (`tests/native/`, built by CMake, run with CTest): seventeen
   executables covering ABI identity/layout (including wrong ABI, wrong
   identity and each public size/alignment), context options and lifetime/
   closed-handle rules, PNG acceptance/rejections and straight alpha, editing
@@ -333,7 +357,10 @@ library (set `QWI_LIBRARY`; see [docs/BUILDING.md](docs/BUILDING.md) and
   `qwi_view_budget_test` (budget validation/refusal/per-frame/context limits),
   `qwi_async_test` (executor jobs, cancel, stale, prefetch, cache, accounting,
   shutdown) and `qwi_timeline_test` (host-clocked timeline: frozen timing
-  points, cover mapping, seek/at errors and 23 reference composed-frame dumps).
+  points, cover mapping, seek/at errors and 23 reference composed-frame dumps),
+  `qwi_m7_test` (streaming, path sources and session budgets), `qwi_owned_test`
+  (owned raster delivery and lifecycle), `qwi_precision_test` (16-bit,
+  metadata and APNG) and `qwi_rotate_angle_test` (arbitrary-angle rotation).
   `qwi_context_release` frees live handles;
   the suite is also run under AddressSanitizer + UndefinedBehaviorSanitizer
   with leak detection (see [docs/VERIFICATION.md](docs/VERIFICATION.md)).
@@ -355,14 +382,13 @@ library (set `QWI_LIBRARY`; see [docs/BUILDING.md](docs/BUILDING.md) and
 
 Tested configuration, exact commands and results (toolchain, platform, native
 library SHA-256, test counts) are recorded in
-[docs/VERIFICATION.md](docs/VERIFICATION.md). In short for 0.3.0: Windows
-x86_64 (MinGW-w64 GCC 15.2.0, CMake/Ninja), the shared SDK build passes
-**13/13 CTest (13,987 checks)**, both external C and C++ consumers exit 0,
-and the Dart package passes **126/126** tests; independent verification of
-the M6-1..M6-4 slices recorded 396/396, 224/224, 79/79 and 132/132 checks with
-exact oracle comparisons (no mismatches).  Earlier Linux x86_64
-static/shared/ASan records for M2-M4 remain in git history.  Other compilers
-or architectures are **not verified**.
+[docs/VERIFICATION.md](docs/VERIFICATION.md). In short for 0.5.0: Windows x64
+(MinGW-w64 GCC 15.2.0) and Linux x64 (Ubuntu, GCC) builds pass 17 native SDK
+tests per variant and the Dart package passes analysis and 158 tests against
+the shared library. Both external C11 and C++17 consumers run successfully
+against each extracted static and shared package. Earlier verification
+records remain in [docs/VERIFICATION.md](docs/VERIFICATION.md). Other
+compilers or architectures (MSVC, clang, 32-bit) are **not verified**.
 
 ## Documentation index
 

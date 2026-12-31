@@ -24,11 +24,13 @@ void main() {
         expectLibraryIdentity(runtime);
         expect(runtime.isClosed, isFalse);
         expect(runtime.capabilities, expectedCapabilities);
-        // Every advertised capability is a non-empty stable token.  The
-        // appended M6-1 id `thumbnail` is a single token (the other appended
-        // ids are dotted), so a single lowercase token is accepted.
+        // Every advertised capability is a non-empty stable token: lowercase
+        // ASCII letters/digits in non-empty segments separated by `.` or `_`
+        // (M6-1's `thumbnail` is a single token; M7's precision id
+        // `loss.decode_report` is the documented underscore case).  Leading,
+        // trailing and doubled separators are not part of the syntax.
         for (final String id in runtime.capabilities) {
-          expect(id, matches(RegExp(r'^[a-z0-9]+(\.[a-z0-9]+)*$')));
+          expect(id, matches(RegExp(r'^[a-z0-9]+([._][a-z0-9]+)*$')));
         }
         // Features outside ABI 1 are not published.
         for (final String id in runtime.capabilities) {

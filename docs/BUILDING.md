@@ -170,7 +170,7 @@ also covers the failure paths and context release with live handles.
 ```
 include/quirewise/image_sdk/qwi.h
 lib/libquirewise_image_sdk.a            (static)
-lib/libquirewise_image_sdk.so{,.1,.0.4.0} (shared)
+lib/libquirewise_image_sdk.so{,.1,.0.5.0} (shared)
 lib/cmake/QuirewiseImageSdk/...          (Config, ConfigVersion, Targets)
 share/doc/QuirewiseImageSdk/...          (README, CHANGELOG, LICENSE, NOTICE, docs)
 ```

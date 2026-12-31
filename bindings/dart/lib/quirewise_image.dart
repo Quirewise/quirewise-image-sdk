@@ -1,5 +1,5 @@
 /// Dart FFI binding and value API for the Quirewise Image SDK (native ABI 1,
-/// package 0.4.0 / M7 streaming).
+/// package 0.5.0 / M7 streaming).
 ///
 /// Load a native library from an explicit path with
 /// [QuirewiseImageRuntime.load] (for example
@@ -83,6 +83,8 @@ export 'src/contract_check.dart' show verifySharedImage;
 export 'src/jobs.dart';
 export 'src/timeline.dart';
 export 'src/view.dart';
+export 'src/precision.dart';
+export 'src/owned.dart';
 export 'src/errors.dart'
     show
         ImageFailure,
@@ -91,6 +93,11 @@ export 'src/errors.dart'
         QuirewiseIncompatibleLibraryException,
         QuirewiseLibraryLoadException;
 export 'src/limits.dart' show QuirewiseImageLimits;
+export 'src/constants.dart'
+    show
+        qwiRotateSampleNearest,
+        qwiRotateSampleBilinear,
+        qwiRotateSampleArea;
 export 'src/runtime.dart'
     show
         EncodeDiagnostics,

@@ -766,6 +766,8 @@ struct QwiJobObj {
     uint32_t state;   /* QwiJobState */
     QwiStatus status; /* terminal status */
     QwiBuffer *result_buffer;
+    uint32_t result_taken; /* owned raster taken; legacy qwi_job_result is STATE */
+    uint32_t result_copied; /* legacy qwi_job_result succeeded; owned delivery is STATE */
     QwiViewResult result_info;
     uint32_t refs;
     int cancel_requested;

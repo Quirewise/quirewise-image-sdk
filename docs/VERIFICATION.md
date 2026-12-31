@@ -1,9 +1,11 @@
-# Verification record for 0.4.0 (ABI 1)
+# Verification record for 0.5.0 (ABI 1)
 
 The Windows x64 (MinGW-w64) and Linux x64 (Ubuntu, GCC) release builds passed
-14 native SDK tests each for shared and static linkage. On each platform the
-Dart binding passed analysis and 147 tests against the shared library. The
-shared libraries export the same 91 API functions. External C11 and C++17
+17 native SDK tests each for shared and static linkage (including the owned
+raster lifecycle test). On each platform the Dart binding passed analysis and
+158 tests against the shared library (including the owned-view, old-library
+fallback and capability-id syntax tests). The
+shared libraries export the same 116 API functions. External C11 and C++17
 consumers were built and run against each extracted static and shared kit.
 
 A 12000 x 9000 RGB PNG (324,162,068 bytes) was opened by path and rendered

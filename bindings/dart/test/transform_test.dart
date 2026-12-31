@@ -461,6 +461,82 @@ void main() {
     });
   });
 
+  group('rotateAngle', () {
+    late QuirewiseImageRuntime runtime;
+
+    setUp(() {
+      runtime = testRuntime();
+    });
+
+    tearDown(() async {
+      await runtime.close();
+    });
+
+    test('exact quarter routes and arbitrary-angle bounds/placement/undo', () async {
+      final Uint8List p = _makeAlpha(5, 3);
+      final ImageProject project = await _project(runtime, 5, 3, p);
+      try {
+        await project.rotateAngle(angleDegrees: 0.0);
+        ImageSnapshot s = await _snap(project);
+        try {
+          await _render(s, width: 5, height: 3);
+          _expectInstances(s, <_ExpectedInstance>[
+            (id: 'first', resource: 'source', x: 0, y: 0, order: 0),
+          ]);
+        } finally {
+          await s.close();
+        }
+
+        await project.rotateAngle(angleDegrees: 90.0);
+        s = await _snap(project);
+        try {
+          await _render(s, width: 3, height: 5);
+          _expectInstances(s, <_ExpectedInstance>[
+            (id: 'first', resource: 'source', x: 0, y: 0, order: 0),
+          ]);
+        } finally {
+          await s.close();
+        }
+        await project.undo();
+
+        await project.rotateAngle(angleDegrees: -90.0);
+        s = await _snap(project);
+        try {
+          await _render(s, width: 3, height: 5);
+        } finally {
+          await s.close();
+        }
+        await project.undo();
+
+        await project.rotateAngle(angleDegrees: 45.0, sampleMode: qwiRotateSampleBilinear);
+        s = await _snap(project);
+        try {
+          final Uint8List rendered = await _render(s, width: 6, height: 6);
+          expect(rendered[3], 0); // transparent corner
+          _expectInstances(s, <_ExpectedInstance>[
+            (id: 'first', resource: 'source', x: 0, y: 0, order: 0),
+          ]);
+        } finally {
+          await s.close();
+        }
+        await project.undo();
+
+        // Non-finite angle is reported as out-of-range rotate.angle.
+        try {
+          await project.rotateAngle(angleDegrees: double.nan);
+          fail('NaN angle should be rejected');
+        } catch (error) {
+          expect(error, isA<ImageSdkException>());
+          final ImageSdkException e = error as ImageSdkException;
+          expect(e.code, ImageFailure.outOfRange);
+          expect(e.detail, 'rotate.angle');
+        }
+      } finally {
+        await project.close();
+      }
+    });
+  });
+
   group('scale', () {
     late QuirewiseImageRuntime runtime;
 

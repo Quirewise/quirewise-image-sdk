@@ -11,7 +11,7 @@ const int qwiAbiVersion = 1;
 const String qwiLibraryId = 'quirewise_image_sdk';
 
 /// Version of the Dart package; the native release version is read at load.
-const String qwiPackageVersion = '0.4.0';
+const String qwiPackageVersion = '0.5.0';
 
 /// Public structure sizes on a 64-bit target (LP64 / LLP64).  The binding
 /// refuses to load on any platform where its Dart FFI sizes differ, and passes
@@ -217,6 +217,11 @@ const int qwiHardMaxUndoDepth = 256;
 
 /// Maximum instance/resource id length excluding the terminating NUL.
 const int qwiIdMax = 256;
+
+/// qwi_rotate_angle() sampling modes (QwiRotateSampleMode).
+const int qwiRotateSampleNearest = 1;
+const int qwiRotateSampleBilinear = 2;
+const int qwiRotateSampleArea = 3;
 
 /// Size of the QwiCapability struct (two pointers).
 const int qwiCapabilitySize = 16;

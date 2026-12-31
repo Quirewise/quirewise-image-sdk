@@ -26,7 +26,7 @@ static void test_version_and_identity(void)
     CHECK(strcmp(qwi_abi_library_id(), "quirewise_image_sdk") == 0);
     CHECK(qwi_version_string() != NULL);
     CHECK(strcmp(qwi_version_string(), QWI_VERSION_STRING) == 0);
-    CHECK(strcmp(qwi_version_string(), "0.4.0") == 0);
+    CHECK(strcmp(qwi_version_string(), "0.5.0") == 0);
     CHECK(QWI_VERSION_MAJOR == 0 && QWI_VERSION_MINOR == 4 && QWI_VERSION_PATCH == 0);
 }
 
@@ -45,7 +45,7 @@ static void test_abi_check_accepts_header_layout(void)
     CHECK(info.version_patch == (uint32_t)QWI_VERSION_PATCH);
     CHECK(info.reserved == 0u);
     CHECK(info.library_id != NULL && strcmp(info.library_id, QWI_LIBRARY_ID) == 0);
-    CHECK(info.version_string != NULL && strcmp(info.version_string, "0.4.0") == 0);
+    CHECK(info.version_string != NULL && strcmp(info.version_string, "0.5.0") == 0);
 
     /* A successful operational call clears the thread-local error record. */
     CHECK(qwi_error_get(&error) == QWI_OK);
@@ -211,6 +211,8 @@ static void test_capability_table(void)
         "view.orientation", "budget.set", "memory.budget",
         "executor", "job.cancel", "job.generation", "prefetch", "cache", "accounting",
         "context.shutdown", "timeline",
+        "png16.decode", "png16.encode", "png16.edit", "loss.decode_report",
+        "metadata.read", "metadata.edit", "apng.write",
     };
     const QwiCapability *capabilities = qwi_capabilities();
     size_t count = 0u;

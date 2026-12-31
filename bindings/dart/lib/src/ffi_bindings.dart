@@ -47,6 +47,10 @@ final class QwiView extends Opaque {}
 /// M6-3 opaque context-owned handles (qwi_executor_*, qwi_job_*, qwi_cache_*).
 final class QwiExecutor extends Opaque {}
 final class QwiJob extends Opaque {}
+
+/// Owned raster handle (qwi_job_result_owned / qwi_raster_data /
+/// qwi_raster_release; additive ABI 1 symbols, optionally present).
+final class QwiOwnedRaster extends Opaque {}
 final class QwiCache extends Opaque {}
 
 /// M6-4 opaque timeline handle (qwi_timeline_*); context-owned, keeps its
@@ -85,6 +89,23 @@ final class QwiContextOptions extends Struct {
 
   @Uint64()
   external int maxUndoDepth;
+}
+
+final class QwiRotateAngleParams extends Struct {
+  @Uint32()
+  external int structSize;
+
+  @Uint32()
+  external int sampleMode;
+
+  @Double()
+  external double angleDegrees;
+
+  @Uint32()
+  external int reserved0;
+
+  @Uint32()
+  external int reserved1;
 }
 
 final class QwiAbiInfo extends Struct {
@@ -1391,6 +1412,12 @@ typedef _CropC = Int32 Function(Pointer<QwiProject>, Int64, Int64, Uint32, Uint3
 typedef _CropD = int Function(Pointer<QwiProject>, int, int, int, int);
 typedef _RotateC = Int32 Function(Pointer<QwiProject>, Uint32);
 typedef _RotateD = int Function(Pointer<QwiProject>, int);
+typedef _RotateAngleParamsInitC = Void Function(Pointer<QwiRotateAngleParams>);
+typedef _RotateAngleParamsInitD = void Function(Pointer<QwiRotateAngleParams>);
+typedef _RotateAngleC = Int32 Function(
+    Pointer<QwiProject>, Pointer<QwiRotateAngleParams>);
+typedef _RotateAngleD = int Function(
+    Pointer<QwiProject>, Pointer<QwiRotateAngleParams>);
 typedef _ScaleC = Int32 Function(Pointer<QwiProject>, Uint32, Uint32);
 typedef _ScaleD = int Function(Pointer<QwiProject>, int, int);
 typedef _SnapshotDiagnosticsC = Int32 Function(
@@ -1514,6 +1541,16 @@ typedef _JobResultC = Int32 Function(
     Pointer<QwiJob>, Pointer<Pointer<QwiBuffer>>, Pointer<QwiViewResult>);
 typedef _JobResultD = int Function(
     Pointer<QwiJob>, Pointer<Pointer<QwiBuffer>>, Pointer<QwiViewResult>);
+typedef _JobResultOwnedC = Int32 Function(
+    Pointer<QwiJob>, Pointer<Pointer<QwiOwnedRaster>>, Pointer<QwiViewResult>);
+typedef _JobResultOwnedD = int Function(
+    Pointer<QwiJob>, Pointer<Pointer<QwiOwnedRaster>>, Pointer<QwiViewResult>);
+typedef _RasterDataC = Pointer<Uint8> Function(
+    Pointer<QwiOwnedRaster>, Pointer<UintPtr>);
+typedef _RasterDataD = Pointer<Uint8> Function(
+    Pointer<QwiOwnedRaster>, Pointer<UintPtr>);
+typedef _RasterReleaseC = Void Function(Pointer<QwiOwnedRaster>);
+typedef _RasterReleaseD = void Function(Pointer<QwiOwnedRaster>);
 typedef _JobCancelC = Int32 Function(Pointer<QwiJob>);
 typedef _JobCancelD = int Function(Pointer<QwiJob>);
 typedef _JobReleaseC = Void Function(Pointer<QwiJob>);
@@ -1671,6 +1708,8 @@ class QuirewiseNativeLibrary {
     required _BufferReleaseD bufferReleaseFn,
     required _CropD cropFn,
     required _RotateD rotateFn,
+    required _RotateAngleParamsInitD rotateAngleParamsInitFn,
+    required _RotateAngleD rotateAngleFn,
     required _ScaleD scaleFn,
     required _SnapshotDiagnosticsD snapshotDiagnosticsFn,
     required _EncodeDiagnosticsD encodeDiagnosticsFn,
@@ -1698,6 +1737,8 @@ class QuirewiseNativeLibrary {
         _bufferReleaseFn = bufferReleaseFn,
         _cropFn = cropFn,
         _rotateFn = rotateFn,
+        _rotateAngleParamsInitFn = rotateAngleParamsInitFn,
+        _rotateAngleFn = rotateAngleFn,
         _scaleFn = scaleFn,
         _snapshotDiagnosticsFn = snapshotDiagnosticsFn,
         _encodeDiagnosticsFn = encodeDiagnosticsFn;
@@ -1737,6 +1778,8 @@ class QuirewiseNativeLibrary {
   final _BufferReleaseD _bufferReleaseFn;
   final _CropD _cropFn;
   final _RotateD _rotateFn;
+  final _RotateAngleParamsInitD _rotateAngleParamsInitFn;
+  final _RotateAngleD _rotateAngleFn;
   final _ScaleD _scaleFn;
   final _SnapshotDiagnosticsD _snapshotDiagnosticsFn;
   final _EncodeDiagnosticsD _encodeDiagnosticsFn;
@@ -1822,6 +1865,10 @@ class QuirewiseNativeLibrary {
   Pointer<QwiContext>? _context;
   bool _closed = false;
   String _reportedVersion = '';
+
+  /// Native context pointer for the additive precision bindings.  The runtime
+  /// owns the context lifetime; callers must not release it.
+  Pointer<QwiContext>? get precisionContext => _context;
 
   bool get isClosed => _closed;
 
@@ -2004,6 +2051,13 @@ class QuirewiseNativeLibrary {
           () => library.lookupFunction<_CropC, _CropD>('qwi_crop')),
       rotateFn: bind<_RotateD>('qwi_rotate',
           () => library.lookupFunction<_RotateC, _RotateD>('qwi_rotate')),
+      rotateAngleParamsInitFn: bind<_RotateAngleParamsInitD>(
+          'qwi_rotate_angle_params_init',
+          () => library.lookupFunction<_RotateAngleParamsInitC,
+                  _RotateAngleParamsInitD>('qwi_rotate_angle_params_init')),
+      rotateAngleFn: bind<_RotateAngleD>('qwi_rotate_angle',
+          () => library.lookupFunction<_RotateAngleC, _RotateAngleD>(
+              'qwi_rotate_angle')),
       scaleFn: bind<_ScaleD>('qwi_scale',
           () => library.lookupFunction<_ScaleC, _ScaleD>('qwi_scale')),
       snapshotDiagnosticsFn: bind<_SnapshotDiagnosticsD>('qwi_snapshot_diagnostics',
@@ -2739,6 +2793,21 @@ class QuirewiseNativeLibrary {
     final int status = _rotateFn(project, quarterTurns);
     if (status != qwiOk) {
       _throwNativeError();
+    }
+  }
+
+  void rotateAngle(Pointer<QwiProject> project, double angleDegrees, int sampleMode) {
+    final Pointer<QwiRotateAngleParams> params = calloc<QwiRotateAngleParams>();
+    try {
+      _rotateAngleParamsInitFn(params);
+      params.ref.sampleMode = sampleMode;
+      params.ref.angleDegrees = angleDegrees;
+      final int status = _rotateAngleFn(project, params);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+    } finally {
+      calloc.free(params);
     }
   }
 
@@ -4334,6 +4403,135 @@ class QuirewiseNativeLibrary {
       calloc.free(out);
       calloc.free(result);
     }
+  }
+
+  _JobResultOwnedD? _jobResultOwnedFn;
+  _RasterDataD? _rasterDataFn;
+  _RasterReleaseD? _rasterReleaseFn;
+  bool? _ownedRasterSupported;
+
+  void _ensureOwnedRasterFns() {
+    if (_jobResultOwnedFn != null) return;
+    _jobResultOwnedFn = _library.lookupFunction<_JobResultOwnedC, _JobResultOwnedD>(
+        'qwi_job_result_owned');
+    _rasterDataFn =
+        _library.lookupFunction<_RasterDataC, _RasterDataD>('qwi_raster_data');
+    _rasterReleaseFn = _library
+        .lookupFunction<_RasterReleaseC, _RasterReleaseD>('qwi_raster_release');
+  }
+
+  /// True when the loaded native library exports the owned-raster symbols.
+  /// Older libraries load normally and keep the copy-based result path.
+  bool get supportsOwnedRaster {
+    if (_ownedRasterSupported == null) {
+      try {
+        _ensureOwnedRasterFns();
+        _ownedRasterSupported = true;
+      } on ArgumentError {
+        _ownedRasterSupported = false;
+      }
+    }
+    return _ownedRasterSupported!;
+  }
+
+  /// Fetches the job result as an owned native raster without copying pixels
+  /// into Dart.  Returns raw addresses plus the tile metadata; on success the
+  /// caller owns the raster and must release it exactly once with
+  /// `qwi_raster_release` (see OwnedRasterReleaser).
+  ({
+    Pointer<QwiOwnedRaster> raster,
+    Pointer<Uint8> data,
+    int size,
+    ({
+      int width,
+      int height,
+      int frame,
+      int flags,
+      int generation,
+      int decodedBytes,
+      int workingBytes,
+      int outputBytes,
+      int cacheBytes
+    }) info
+  }) jobResultOwned(Pointer<QwiJob> job) {
+    _requireAsync();
+    if (!supportsOwnedRaster) {
+      throw ImageSdkError(
+        code: ImageFailure.unsupported,
+        operation: 'qwi_job_result_owned',
+        message: 'the loaded native library does not provide owned raster delivery',
+        detail: 'view.result.owned_unavailable',
+        status: qwiEUnsupported,
+        statusName: 'unsupported',
+      );
+    }
+    final Pointer<Pointer<QwiOwnedRaster>> out = calloc<Pointer<QwiOwnedRaster>>();
+    final Pointer<QwiViewResult> result = calloc<QwiViewResult>();
+    try {
+      result.ref
+        ..structSize = sizeOf<QwiViewResult>()
+        ..version = qwiBrowseApiVersion;
+      final int status = _jobResultOwnedFn!(job, out, result);
+      if (status != qwiOk) {
+        _throwNativeError();
+      }
+      final Pointer<QwiOwnedRaster> raster = out.value;
+      if (raster == nullptr) {
+        throw ImageSdkError(
+          code: ImageFailure.internal,
+          operation: 'qwi_job_result_owned',
+          message: 'native owned job result reported success without publishing a raster',
+          detail: 'internal.state',
+          status: qwiEInternal,
+          statusName: 'internal',
+        );
+      }
+      final Pointer<UintPtr> sizeOut = calloc<UintPtr>();
+      try {
+        final Pointer<Uint8> data = _rasterDataFn!(raster, sizeOut);
+        final QwiViewResult r = result.ref;
+        final int size = sizeOut.value;
+        if (data == nullptr || size != r.width * r.height * 4) {
+          _rasterReleaseFn!(raster);
+          throw ImageSdkError(
+            code: ImageFailure.internal,
+            operation: 'qwi_job_result_owned',
+            message: 'native owned job result returned $size bytes for '
+                '${r.width}x${r.height}, expected RGBA8',
+            detail: 'internal.state',
+            status: qwiEInternal,
+            statusName: 'internal',
+          );
+        }
+        return (
+          raster: raster,
+          data: data,
+          size: size,
+          info: (
+            width: r.width,
+            height: r.height,
+            frame: r.frame,
+            flags: r.flags,
+            generation: r.generation,
+            decodedBytes: r.decodedBytes,
+            workingBytes: r.workingBytes,
+            outputBytes: r.outputBytes,
+            cacheBytes: r.cacheBytes,
+          ),
+        );
+      } finally {
+        calloc.free(sizeOut);
+      }
+    } finally {
+      calloc.free(out);
+      calloc.free(result);
+    }
+  }
+
+  void rasterRelease(Pointer<QwiOwnedRaster> raster) {
+    if (raster == nullptr) return;
+    _ensureOwnedRasterFns();
+    _rasterReleaseFn!(raster);
   }
 
   void jobCancel(Pointer<QwiJob> job) {

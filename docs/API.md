@@ -32,7 +32,7 @@ semantics.
 ```c
 unsigned int qwi_abi_version(void);        /* returns 1 */
 const char  *qwi_abi_library_id(void);     /* returns "quirewise_image_sdk" */
-const char  *qwi_version_string(void);     /* e.g. "0.4.0" */
+const char  *qwi_version_string(void);     /* e.g. "0.5.0" */
 QwiStatus qwi_abi_check(const QwiAbiCheck *expected, QwiAbiInfo *out_info);
 const QwiCapability *qwi_capabilities(void);
 ```
@@ -572,6 +572,7 @@ section is the reference summary. Capability/rejection matrix:
 ```c
 QwiStatus qwi_crop(QwiProject *project, int64_t x, int64_t y, uint32_t width, uint32_t height);
 QwiStatus qwi_rotate(QwiProject *project, uint32_t quarter_turns);
+QwiStatus qwi_rotate_angle(QwiProject *project, const QwiRotateAngleParams *params);
 QwiStatus qwi_scale(QwiProject *project, uint32_t numerator, uint32_t denominator);
 ```
 
@@ -587,6 +588,7 @@ below describes the new state given the old canvas `W×H` and an old placement
 |---|---|---|---|
 | `qwi_crop(x,y,w,h)` | negative origin or `w==0`/`h==0` → `QWI_E_OUT_OF_RANGE` (`crop.region`); `x+w > W` or `y+h > H` (or coordinates outside int64) → `QWI_E_OUT_OF_RANGE` (`crop.out_of_bounds`); never clamped | `w×h`; origin = old `(x,y)` | Rect intersection `[ix0,ix1)×[iy0,iy1)` in old canvas coords. Empty → placement dropped. Whole resource inside → same resource object, new origin `(ix0-x, iy0-y)`. Partial → new resource with the sub-rectangle `[ix0-px, ix1-px)×[iy0-py, iy1-py)` of the old resource; origin `(ix0-x, iy0-y)`. Placements sharing one old resource with the same sub-rectangle share one new resource. Derived resource id `<old>-crop-<left>-<top>-<width>-<height>` (truncated to fit 255 bytes, then made unique against all new-state ids). Uncovered pixels transparent black; zero instances is valid and IR-round-trips. |
 | `qwi_rotate(q)` | `q` not in {1,2,3} → `QWI_E_OUT_OF_RANGE` (`rotate.quarters`) | `q==2` → `W×H`; `q∈{1,3}` → `H×W` | Clockwise `q×90°`. Resource `w×h` → `(q==2 ? w×h : h×w)`, same resource id. New origin: q=1 `(H-py-h, px)`; q=2 `(W-px-w, H-py-h)`; q=3 `(py, W-px-w)`. Pixel mapping for new local `(nx,ny)` from old local `(lx,ly)`: q=1 `(lx=h-1-nx, ly=ny)`; q=2 `(lx=w-1-nx, ly=h-1-ny)`; q=3 `(lx=w-1-ny, ly=nx)` — every R,G,B,A byte moves exactly. Sharing/distinct bindings by old resource identity are preserved (one rotated resource per old object, same id). |
+| `qwi_rotate_angle(params)` | non-finite angle → `QWI_E_OUT_OF_RANGE` (`rotate.angle`); bad sample_mode → `QWI_E_INVALID_ARGUMENT` (`argument.enum`); bad params → `argument.null`/`argument.invalid` | exact multiples of 90 (within 1e-9) route to `qwi_rotate(1/2/3)`; 0 mod 360 is a no-op with no revision; other angles use the symmetric box `max(W,ceil(W\|cos\|+H\|sin\|)) × max(H,ceil(H\|sin\|+W\|cos\|))` | Resampling via Image/ImgProc (`NEAREST`/`BILINEAR`/`AREA`), RGBA straight alpha, transparent corners, one rotated resource per old resource with the same id and sharing. Placement centres rotate about the canvas centre; new origin is `llround(new_centre - new_size/2)`. One undoable revision on success; limits/pixel failures leave the project unchanged. |
 | `qwi_scale(num,den)` | `num==0` or `den==0` → `QWI_E_OUT_OF_RANGE` (`scale.ratio`); derived dims above `max_dimension` → `QWI_E_LIMIT` (`limit.dimension`); derived canvas pixels above `max_pixels` → `QWI_E_LIMIT` (`limit.pixels`); checked on 64-bit values before any allocation | `W'=scaled(W)`, `H'=scaled(H)` with `scaled(v)=max(1, floor((v*num + floor(den/2))/den))` | Resource `w'×h' = scaled(w)×scaled(h)`, same resource id. Sampling: destination index `d` reads source `min(v-1, floor(((2d+1)*den)/(2*num)))` on each axis (nearest neighbour at the destination pixel centre; integer 2× replicates each pixel as 2×2; 1/2 of 4 samples indices 1,3; 1/4 of 16 samples 2,6,10,14). Placement origin `(px' = floor((px*num+den/2)/den), py' likewise)`; if `px'+w' > W'` clamp to `W'-w'`, same downward (safe because `w'≤W'`, `h'≤H'`). One scaled resource per old resource object, sharing preserved. |
 
 Composition: transforms can be mixed with duplicate/grayscale in any order;
@@ -664,6 +666,7 @@ from `qwi_encode(QWI_OUTPUT_JPEG)`.
 | `qwi_crop` negative origin or zero size | `QWI_E_OUT_OF_RANGE` | `out_of_range` | `crop.region` |
 | `qwi_crop` rectangle outside canvas | `QWI_E_OUT_OF_RANGE` | `out_of_range` | `crop.out_of_bounds` |
 | `qwi_rotate` q not 1/2/3 (including 0) | `QWI_E_OUT_OF_RANGE` | `out_of_range` | `rotate.quarters` |
+| `qwi_rotate_angle` non-finite angle | `QWI_E_OUT_OF_RANGE` | `out_of_range` | `rotate.angle` |
 | `qwi_scale` zero numerator/denominator | `QWI_E_OUT_OF_RANGE` | `out_of_range` | `scale.ratio` |
 | `qwi_scale` derived dims/pixels above limits | `QWI_E_LIMIT` | `too_large` | `limit.dimension` / `limit.pixels` |
 | OOM in any transform / JPEG path | `QWI_E_NOMEM` | `memory` | `memory.allocation` |
@@ -1282,8 +1285,9 @@ request may address a >1e9-pixel source.
 
 For reader sources the default category limits for `decoded`, `working` and
 `output` are the session total budget, so a bounded full-frame fallback (for
-example a 6000x4000 interlaced PNG: 24 Mpx, 96 MiB RGBA) is admitted when the
-session total fits.  An explicit `QwiBudget` category cap still applies, and
+example an animated or oriented large source that needs a whole-frame
+fallback) is admitted when the session total fits.  An explicit `QwiBudget`
+category cap still applies, and
 an explicit `QwiContextOptions.max_pixels` still bounds the fallback full
 decode and the output tile.  `max_dimension`/`max_pixels` always bound the
 output raster: the 1920x1080 and 4K viewports are within the defaults; a single
@@ -1337,7 +1341,9 @@ reserved before the session is created and committed to `working` for the
 view's lifetime; they are released with the view.  Formats whose plan reports
 no native stream at all (interlaced PNG, animated formats, unsupported
 layouts, progressive JPEG until the codec reports streaming) release the
-session immediately and use a bounded full-decode fallback.
+session immediately and use a bounded full-decode fallback.  Static
+single-frame Adam7 interlaced PNG is now a native sequential stream (seven
+passes, no whole-frame raster); animated PNG still takes the fallback.
 `qwi_view_path` reports, without allocating pixels or reading the source:
 
 * `path`: 1 full decode then crop/scale, 2 random native region, 3 sequential
