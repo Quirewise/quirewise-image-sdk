@@ -35,11 +35,15 @@ this release, and the binaries are not code-signed.
 - New symbols are optional additions. A 0.5.0 C caller uses `qwi_abi_check`
   first; a Dart caller uses the 0.5.0 binding loader. There is no fallback
   library and no alternate ABI.
-- A 0.4.0 native library does not provide the new symbols. With the 0.5.0
-  Dart binding, `submitOwned` on an older library fails with
-  `ImageFailure.unsupported` / `view.result.owned_unavailable`; the legacy
-  `submit` path remains available. Missing required symbols are otherwise an
-  explicit loader/incompatible-library error.
+- The published 0.4.0 native library predates the export-list correction that
+  added `qwi_rotate_angle` and `qwi_rotate_angle_params_init`. The 0.5.0 Dart
+  loader eagerly resolves every required ABI 1 symbol, so that binary is
+  rejected as incomplete (`ImageFailure.incompatibleLibrary`) rather than
+  partially loaded. Keep the 0.4.0 binding with the 0.4.0 native library, or
+  upgrade both to 0.5.0. A pre-owned library that exports the complete required
+  ABI 1 set and lacks only the owned symbols keeps the legacy copy path and
+  makes `submitOwned` fail with `ImageFailure.unsupported` /
+  `view.result.owned_unavailable`.
 
 ## Initialization and minimal calls
 

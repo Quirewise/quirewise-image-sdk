@@ -26,8 +26,11 @@ symbols so Linux .so and Windows DLL both expose the required set (116).
 Dart adds OwnedImageViewResult
 (zero-copy view + idempotent dispose + Finalizer fallback; `rgba` throws
 StateError after dispose) and BrowseView.submitOwned / BrowseOwnedJob;
-session.close() fails pending owned jobs as cancelled, and older native
-libraries without the symbols report ImageFailure.unsupported on submitOwned.
+session.close() fails pending owned jobs as cancelled. A pre-owned native
+library with the complete required ABI 1 symbol set but without the owned
+symbols reports ImageFailure.unsupported on submitOwned; the published 0.4.0
+native library lacks the required rotate_angle exports and is rejected by the
+0.5.0 loader as incomplete.
 examples/dart/bin/qwi_browse_workload.dart now consumes owned results and
 records owned_delivered/owned_released (legacy dart_copy_* counters and fields
 stay).  Tests: tests/native/qwi_owned_test.c (pixels/metadata, stale and

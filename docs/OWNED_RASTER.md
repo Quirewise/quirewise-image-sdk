@@ -30,9 +30,13 @@
   when the owned result is taken.  The process memory gate is unchanged: the
   pixels still count in the process RSS while the caller holds them.
 - `QWI_ABI_VERSION` stays 1 and the capability table stays 52 entries; the new
-  symbols are detected by lazy symbol lookup.  New Dart + old native libraries
-  keep working (owned mode reports unsupported); old Dart + new native
-  libraries are unaffected.
+  symbols are detected by lazy symbol lookup once the library passes the
+  required ABI/browse gates. New Dart plus an older native library keep working
+  only when that library exports the complete required ABI 1 set (including
+  `qwi_rotate_angle` and `qwi_rotate_angle_params_init`); owned mode then
+  reports unsupported. The published 0.4.0 library lacks those two required
+  exports and is rejected by the 0.5.0 loader as incomplete. Old Dart + new
+  native libraries are unaffected.
 
 ## Dart
 
@@ -52,13 +56,16 @@
   metadata to the main isolate — pixels are never copied through the Dart
   heap.  Stale/superseded/closed/discarded results are released exactly once;
   `session.close()` fails pending owned jobs with `ImageFailure.cancelled`
-  just like the legacy path.  With an older native library that lacks the
-  three symbols, `submitOwned` fails with `ImageFailure.unsupported` detail
-  `view.result.owned_unavailable` while the legacy path keeps working.
+  just like the legacy path. With an older native library that exports the
+  complete required ABI 1 set but lacks the three owned symbols, `submitOwned`
+  fails with `ImageFailure.unsupported` detail `view.result.owned_unavailable`
+  while the legacy path keeps working. The published 0.4.0 native library is
+  rejected earlier at load because it lacks the two required `rotate_angle`
+  exports.
 - Tests: `bindings/dart/test/owned_view_test.dart` (pixels/dart-copy
   counters, idempotent dispose and disposed access, stale, release after
   session close, close with pending owned jobs, Finalizer fallback) and
   `owned_legacy_library_test.dart` (runs when `QWI_LEGACY_LIBRARY` names a
-  pre-owned shared library, e.g. the r1 v1 SDK `a7030db`).
+  pre-owned shared library containing the complete required ABI 1 symbol set).
 - The legacy `submit` / `BrowseJob.result` / `ImageViewResult` path is
   unchanged (Dart-owned copies, same counters).
