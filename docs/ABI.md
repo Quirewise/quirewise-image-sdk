@@ -4,10 +4,10 @@
 
 | Thing | Version in this round | Notes |
 |---|---|---|
-| Product `quirewise-image-sdk` | 0.4.0 | Streaming views, 91 exports, 45 capability IDs |
+| Product `quirewise-image-sdk` | 0.5.0 | Streaming views, precision/metadata, owned raster; 116 exports, 52 capability IDs |
 | Native library `quirewise_image_sdk` | **ABI major 1** (`QWI_ABI_VERSION`) | independent of PDF SDK, Image, Pixel and IR ABIs |
-| Native release version | 0.4.0 (`qwi_version_string`, `QwiAbiInfo`) | release number distinct from ABI major; M2 0.1.0, M3 0.2.0 |
-| Dart package `quirewise_image` | 0.4.0, SDK `^3.11.0` | `ffi ^2.1.0`; tested with Dart 3.11.5 |
+| Native release version | 0.5.0 (`qwi_version_string`, `QwiAbiInfo`) | release number distinct from ABI major; M2 0.1.0, M3 0.2.0 |
+| Dart package `quirewise_image` | 0.5.0, SDK `^3.11.0` | `ffi ^2.1.0`; tested with Dart 3.11.5 |
 | QWIR image dialect | `org.quirewise.image` version 1 | `Canvas`, `Rgba8Image`, `Placement`; module `image` |
 | QWIR text / QWB binary | prototype 0.1 / 0.1 | produced by linked Quirewise IR 0.1.0; not frozen |
 | `Quirewise::Image` | 0.10.0 | must be built with `QUIREWISE_IMAGE_BUILD_IR_DIALECT=ON` |
@@ -53,7 +53,7 @@ before the gate). The test suite covers a real non-SDK shared library, a fake
 reporting ABI 99, a fake reporting ABI 1 with the wrong identity, a missing
 path, a non-library text file and an empty path (argument error).
 
-## Exported symbols (85 including preview, M6-1 browse, M6-2 view, M6-3 async/cache/accounting and M6-4 timeline support)
+## Exported symbols (116 including preview, streaming, precision, metadata and owned-raster support)
 
 `nm -D --defined-only libquirewise_image_sdk.so` in the tested shared build
 returns exactly these symbols, all beginning with `qwi_`; no upstream `qw_*`,
@@ -167,7 +167,7 @@ expected `qwi_*` set.
 | Build | Library file | Notes |
 |---|---|---|
 | static (`-DQUIREWISE_IMAGE_SDK_BUILD_SHARED=OFF`, default) | `lib/libquirewise_image_sdk.a` (Linux); `lib/libquirewise_image_sdk.a` (MinGW) | default build; consumers resolve Quirewise dependencies through their CMake targets |
-| shared (`-DQUIREWISE_IMAGE_SDK_BUILD_SHARED=ON`) | Linux: `lib/libquirewise_image_sdk.so` → `.so.1` → `.so.0.4.0`; Windows x64 (MinGW gcc 15.2, verified M6-0): `quirewise_image_sdk.dll` + import library | `SOVERSION 1`, `VERSION 0.4.0`; `DT_RPATH` includes `$ORIGIN` and dependency library directories |
+| shared (`-DQUIREWISE_IMAGE_SDK_BUILD_SHARED=ON`) | Linux: `lib/libquirewise_image_sdk.so` → `.so.1` → `.so.0.5.0`; Windows x64 (MinGW gcc 15.2): `quirewise_image_sdk.dll` + import library | `SOVERSION 1`, `VERSION 0.5.0`; `DT_RPATH` includes `$ORIGIN` and dependency library directories |
 
 Install prefix layout (both variants):
 
@@ -299,7 +299,7 @@ For ABI 1:
 
 ## 0.4.0 additions (ABI major 1)
 
-M7 adds **6 exported symbols** to the M6 set of 85 (91 total) and 5 capability
+M7 adds **6 exported symbols** to the M6 set of 85 (111 total) and 5 capability
 ids (45 total).  No existing symbol, layout, status or semantic is removed or
 changed.  The new surface is appended to `qwi_browse.h`:
 
@@ -330,7 +330,7 @@ layouts do not include the M7 structures).  Each new entry validates its own
 `"input.open_file"`, `"budget.source"`, `"budget.total"`, `"budget.<category>"`,
 `"view.cancelled"`, `"job.stale"` (existing), `"source.not_streamable"`.
 
-Exports: the Windows `.def` and Linux `.map` list all 91 symbols; the DLL/.so
+Exports: the Windows `.def` and Linux `.map` list all 116 symbols; the DLL/.so
 still exposes only `qwi_*`.  Static and shared SDK builds export the same
 symbols; the external C11 consumer is built against the installed package.
 
@@ -341,3 +341,56 @@ render), while the old v0.3.0 library still refuses the 324 MB PNG under its
 old default limits.  The old consumer must not call M7-only symbols; new
 consumers against the old DLL get the loader's missing-symbol error or the
 normal status/ABI diagnostics — no fallback library is loaded.
+
+## 0.5.0 additions (ABI major 1)
+
+Version 0.5.0 keeps ABI major 1 and the 52 capability IDs. It adds:
+
+- native 16-bit raster decode/encode and a lossless 16-bit edit session
+  (`qwi_pixels16_*`, `qwi_pixels16_edit_*`), an explicit legacy-decode loss
+  report (`qwi_decode_loss`), PNG metadata/colour access (`qwi_metadata_*`)
+  and APNG write (`qwi_apng_encode`);
+- arbitrary-angle rotation through `qwi_rotate_angle` and
+  `qwi_rotate_angle_params_init`, while the existing quarter-turn
+  `qwi_rotate` contract is unchanged;
+- project/edit state owned by `Quirewise::Image` behind the existing project
+  and snapshot handles, with no public `qwi_*` signature change;
+- zero-copy owned job results through the three symbols below.
+
+The 16-bit, metadata, APNG and arbitrary-angle surfaces are additive.
+Existing 0.4.0 call sequences retain their semantics; new calls require the
+matching 0.5.0 library and binding. See
+[docs/UPGRADE-0.5.0.md](UPGRADE-0.5.0.md).
+
+### Owned raster delivery
+
+Three optional exported symbols (116 total; capability table unchanged at 52;
+ABI major still 1) are declared in `qwi_owned.h`, which is included at the end
+of `qwi_browse.h`:
+
+| symbol | kind |
+|---|---|
+| `qwi_job_result_owned` | zero-copy transfer of a job's result pixels to a caller-owned `QwiOwnedRaster`; marks the job result taken |
+| `qwi_raster_data` | borrowed pixel pointer and byte size, valid until release |
+| `qwi_raster_release` | release an owned raster once (`NULL` is a no-op); context/thread independent |
+
+`QwiOwnedRaster` is opaque and has no layout.  Resolve the three symbols
+lazily (as the Dart binding does) after `qwi_abi_check` /
+`qwi_browse_abi_check`; older libraries without them keep the copy path and
+`qwi_job_result_owned` callers report unsupported.  Once the owned raster has
+been taken, a later `qwi_job_result` or `qwi_job_result_owned` on the same job
+returns `QWI_E_STATE` detail `"job.result_taken"`.  Conversely, once a legacy
+`qwi_job_result` has succeeded on a job, `qwi_job_result_owned` returns the
+same `QWI_E_STATE` / `"job.result_taken"`; the legacy call stays repeatable
+(every call still returns a fresh copy).  Pixels of an owned result
+leave the native session output accounting when taken, but still count in the
+process RSS gate while the caller holds them.  See `docs/OWNED_RASTER.md`.
+
+Export-list correction in the same change: `qwi_rotate_angle` and
+`qwi_rotate_angle_params_init` were already public declarations and were
+exported by the Windows DLL via `QWI_API`/`dllexport`, but were missing from
+`quirewise_image_sdk.def` and `quirewise_image_sdk.map` (so the Linux shared
+library hid them and the official Dart loader could not resolve the required
+`qwi_rotate_angle_params_init`).  Both are now listed in `.def` and `.map`;
+the documented total is 116 (the earlier 111/114 counts omitted these two
+pre-existing exports).  No ABI major, capability id or symbol semantic changes.

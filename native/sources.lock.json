@@ -1,0 +1,95 @@
+{
+  "schema": 1,
+  "updated": "2026-12-31",
+  "note": "Pinned public Quirewise dependency commits for the Image SDK 0.5.0 release build. The product commit is recorded in the release artifact manifest.",
+  "repos": [
+    {
+      "name": "quirewise-av1",
+      "commit": "a8aa9709cbc240e3db41f1b8f69bcdeb378a119d"
+    },
+    {
+      "name": "quirewise-bzip2",
+      "commit": "59a8f22baeabee1391f3284d36cf09a44d2c2ec8"
+    },
+    {
+      "name": "quirewise-ccitt",
+      "commit": "a25deed2dd5d49a154c0942189903a04f174b924"
+    },
+    {
+      "name": "quirewise-color",
+      "commit": "e8277acf920c2d9338c2bcaac8fbfaa813d040fe"
+    },
+    {
+      "name": "quirewise-core",
+      "commit": "8c26df73182608c0a1e4e1cf36b75c4819587a27"
+    },
+    {
+      "name": "quirewise-deflate",
+      "commit": "711ac74311866914bbfe80c667f421b30d36fc0c"
+    },
+    {
+      "name": "quirewise-geometry",
+      "commit": "5fa0afc64da35072c60a266c7cf2b6d6d5777432"
+    },
+    {
+      "name": "quirewise-heif",
+      "commit": "47370dbe1733620dabb00cda9144ad5e95a6a5e8"
+    },
+    {
+      "name": "quirewise-hevc",
+      "commit": "db93472a762d7b093832b3555a1fe4857c72b8b4"
+    },
+    {
+      "name": "quirewise-image",
+      "commit": "3fc80a2418b4e5a4a2591a1056153390cd0dad4a"
+    },
+    {
+      "name": "quirewise-imgproc",
+      "commit": "62658fb2f362f56a8aaf674deebf98e0bd508571"
+    },
+    {
+      "name": "quirewise-ir",
+      "commit": "b78748641a7a33cbb0f5fff334f1e35a8b4ac0e8"
+    },
+    {
+      "name": "quirewise-jp2",
+      "commit": "220e2027cda1aeb3881426b8589644ee28095d02"
+    },
+    {
+      "name": "quirewise-jpeg",
+      "commit": "f8fa709c33dd989625fb6bb03c3c204e7758ddc6"
+    },
+    {
+      "name": "quirewise-jxl",
+      "commit": "275c23174d788eb7af81e020b6efca4dbef49166"
+    },
+    {
+      "name": "quirewise-lzma",
+      "commit": "6d30198d0d6ef0b09c6a2ba1737c71b3a88035ee"
+    },
+    {
+      "name": "quirewise-pixel",
+      "commit": "11d467f44d102b20f173fac3689c90570ce5b5ab"
+    },
+    {
+      "name": "quirewise-png",
+      "commit": "5b3f5842ee16d8663d4828731445c9951c340df9"
+    },
+    {
+      "name": "quirewise-tiff",
+      "commit": "00dfdbdeb75c53e54f3d9eb5a9dd275d01685b26"
+    },
+    {
+      "name": "quirewise-types",
+      "commit": "1fd6726668754c5a03e19951185e716d090515b3"
+    },
+    {
+      "name": "quirewise-vision",
+      "commit": "6bb92110d7b045236f50c69e4c85778755f18af1"
+    },
+    {
+      "name": "quirewise-webp",
+      "commit": "d86589098ffbd2f8dc97039a0ebdeb8c031239f2"
+    }
+  ]
+}

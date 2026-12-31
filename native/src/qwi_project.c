@@ -1,11 +1,12 @@
 /*
  * Quirewise Image SDK - projects, PNG input, snapshots and editing.
  *
- * Editing is expressed as whole immutable states: an edit builds a new
- * QwiState (cloning placements and taking references on shared resources),
- * then atomically publishes it and records the previous state in the undo
- * history.  Snapshots own a state reference, so older snapshots, undo states
- * and the current state never alias mutable data.
+ * Project/edit state is owned by Quirewise::Image (quirewise/image/edit.h):
+ * immutable states, shared resources, placements, snapshots, undo and atomic
+ * commit all live there.  This file keeps the SDK ABI, handle registry,
+ * limits, diagnostics and decoded-input orchestration, and delegates every
+ * edit to the Image edit API.  Snapshot handles hold an Image snapshot, so
+ * older snapshots and undo states never alias mutable data.
  *
  * PNG handling goes through Quirewise::Image's public pixels API only
  * (quirewise/image/pixels.h).  This file never includes a private Image
@@ -14,8 +15,10 @@
 #include "qwi_internal.h"
 
 #include "quirewise/image/pixels.h"
+#include "quirewise/image/transform.h"
 
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,28 +34,18 @@ static size_t qwi_png_be32(const uint8_t *bytes)
 }
 
 /* ------------------------------------------------------------------------- */
-/* Payload destructors                                                       */
+/* Payload destructors, geometry and project construction                     */
 /* ------------------------------------------------------------------------- */
 
 void qwi__project_payload_free(QwiProjectObj *project)
 {
-    uint32_t index;
-
     if (project == NULL) {
         return;
     }
-    if (project->current != NULL) {
-        qwi__state_unref(project->current);
-        project->current = NULL;
+    if (project->edit != NULL) {
+        qwimage_edit_release(project->edit);
+        project->edit = NULL;
     }
-    for (index = 0u; index < project->undo_count; index++) {
-        qwi__state_unref(project->undo[index]);
-        project->undo[index] = NULL;
-    }
-    free(project->undo);
-    project->undo = NULL;
-    project->undo_count = 0u;
-    project->undo_capacity = 0u;
     free(project);
 }
 
@@ -61,31 +54,12 @@ void qwi__snapshot_payload_free(QwiSnapshotObj *snapshot)
     if (snapshot == NULL) {
         return;
     }
-    qwi__state_unref(snapshot->state);
-    snapshot->state = NULL;
+    if (snapshot->snapshot != NULL) {
+        qwimage_edit_snapshot_release(snapshot->snapshot);
+        snapshot->snapshot = NULL;
+    }
     free(snapshot);
 }
-
-void qwi__project_clear_undo(QwiProjectObj *project)
-{
-    uint32_t index;
-
-    if (project == NULL) {
-        return;
-    }
-    for (index = 0u; index < project->undo_count; index++) {
-        qwi__state_unref(project->undo[index]);
-        project->undo[index] = NULL;
-    }
-    free(project->undo);
-    project->undo = NULL;
-    project->undo_count = 0u;
-    project->undo_capacity = 0u;
-}
-
-/* ------------------------------------------------------------------------- */
-/* Geometry checks                                                           */
-/* ------------------------------------------------------------------------- */
 
 QwiStatus qwi__check_geometry(QwiContext *context, uint32_t width, uint32_t height)
 {
@@ -109,68 +83,64 @@ QwiStatus qwi__check_geometry(QwiContext *context, uint32_t width, uint32_t heig
     return QWI_OK;
 }
 
-/* ------------------------------------------------------------------------- */
-/* One-instance project construction                                         */
-/* ------------------------------------------------------------------------- */
-
-/* Takes ownership of rgba_taken on every path (frees it on failure). */
-QwiStatus qwi__project_from_rgba_owned(QwiContext *context, uint32_t width, uint32_t height,
-                                       uint8_t *rgba_taken, const QwiProvenance *source,
-                                       QwiProject **out_project)
+static void qwi__edit_options(const QwiContext *context, QwImageEditOptions *options)
 {
-    QwiState *state = NULL;
-    QwiResource *resource = NULL;
-    QwiPlacement *placements = NULL;
-    QwiProjectObj *project = NULL;
+    qwimage_edit_options_init(options);
+    options->max_dimension = context->max_dimension;
+    options->max_instances = context->max_instances;
+    options->max_pixels = context->max_pixels;
+    options->max_undo_depth = context->max_undo_depth;
+}
+
+static QwiStatus qwi__edit_failure(QwStatus status, const char *what)
+{
+    switch (status) {
+    case QW_STATUS_ERR_OUT_OF_MEMORY:
+        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                         "out of memory %s", what);
+    case QW_STATUS_ERR_RESOURCE_LIMIT:
+        return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "limit.dimension",
+                         "configured limits were exceeded while %s", what);
+    case QW_STATUS_ERR_UNSUPPORTED:
+        return qwi__fail(QWI_E_UNSUPPORTED, QWI_ERROR_UNSUPPORTED, "unsupported",
+                         "operation is unsupported while %s", what);
+    case QW_STATUS_ERR_CANCELLED:
+        return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                         "unexpected cancellation while %s", what);
+    case QW_STATUS_ERR_INVALID_ARGUMENT:
+        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT,
+                         "argument.invalid", "invalid argument while %s", what);
+    default:
+        return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                         "unexpected image edit status %d while %s", (int)status, what);
+    }
+}
+
+static QwiStatus qwi__project_from_pixels(QwiContext *context, const QwImagePixels *pixels,
+                                          uint32_t source_format, uint32_t exif_orientation,
+                                          uint32_t metadata_discarded, QwiProject **out_project)
+{
+    QwImageEditOptions options;
+    QwImageEdit *edit = NULL;
+    QwiProjectObj *project;
     QwiHandle *handle;
+    QwStatus status;
 
-    *out_project = NULL;
-    state = qwi__state_new("canvas", width, height);
-    if (state == NULL) {
-        free(rgba_taken);
-        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                         "out of memory allocating the project state");
+    qwimage_edit_options_init(&options);
+    qwi__edit_options(context, &options);
+    status = qwimage_edit_create_rgba_source(pixels, &options, source_format,
+                                             exif_orientation, metadata_discarded, &edit);
+    if (status != QW_STATUS_OK) {
+        return qwi__edit_failure(status, "creating the project state");
     }
-    if (source != NULL) {
-        state->source = *source;
-    }
-    resource = qwi__resource_new("source", width, height, rgba_taken);
-    if (resource == NULL) {
-        qwi__state_unref(state);
-        free(rgba_taken);
-        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                         "out of memory allocating the image resource");
-    }
-    placements = (QwiPlacement *)calloc(1u, sizeof(*placements));
-    if (placements == NULL) {
-        qwi__resource_unref(resource);
-        qwi__state_unref(state);
-        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                         "out of memory allocating the placement list");
-    }
-    qwi__copy_cstr(placements[0].id, sizeof(placements[0].id), "first");
-    placements[0].resource = resource;
-    placements[0].x = 0;
-    placements[0].y = 0;
-    placements[0].order = 0;
-    state->placements = placements;
-    state->placement_count = 1u;
-    placements = NULL;
-    resource = NULL; /* both owned by `state` from here on */
-
     project = (QwiProjectObj *)calloc(1u, sizeof(*project));
     if (project == NULL) {
-        qwi__state_unref(state);
+        qwimage_edit_release(edit);
         return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
                          "out of memory allocating the project record");
     }
     project->context = context;
-    project->current = state;
-    state = NULL;
-    project->undo = NULL;
-    project->undo_count = 0u;
-    project->undo_capacity = 0u;
-
+    project->edit = edit;
     handle = qwi__handle_new(context, QWI_HANDLE_PROJECT, project);
     if (handle == NULL) {
         qwi__project_payload_free(project);
@@ -180,16 +150,50 @@ QwiStatus qwi__project_from_rgba_owned(QwiContext *context, uint32_t width, uint
     return QWI_OK;
 }
 
-/* ------------------------------------------------------------------------- */
-/* qwi_from_rgba                                                             */
-/* ------------------------------------------------------------------------- */
+/* Takes ownership of rgba_taken on every path (frees it on failure). */
+QwiStatus qwi__project_from_rgba_owned(QwiContext *context, uint32_t width, uint32_t height,
+                                       uint8_t *rgba_taken, uint32_t source_format,
+                                       uint32_t exif_orientation, uint32_t metadata_discarded,
+                                       QwiProject **out_project)
+{
+    QwImagePixels pixels;
+    QwiStatus status;
+
+    if (out_project == NULL) {
+        free(rgba_taken);
+        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "argument.null",
+                         "project construction requires a non-NULL out_project");
+    }
+    *out_project = NULL;
+    if (rgba_taken == NULL || width == 0u || height == 0u) {
+        free(rgba_taken);
+        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "argument.null",
+                         "project pixels and dimensions must be valid");
+    }
+    memset(&pixels, 0, sizeof(pixels));
+    pixels.pixels = rgba_taken;
+    pixels.size = (size_t)width * (size_t)height * 4u;
+    pixels.stride = (size_t)width * 4u;
+    pixels.width = width;
+    pixels.height = height;
+    pixels.format = QWIMAGE_PIXEL_RGBA32;
+    status = qwi__project_from_pixels(context, &pixels, source_format, exif_orientation,
+                                      metadata_discarded, out_project);
+    free(rgba_taken);
+    return status;
+}
 
 QwiStatus qwi_from_rgba(QwiContext *context, uint32_t width, uint32_t height,
                         const uint8_t *rgba, size_t size, QwiProject **out_project)
 {
-    QwiStatus status;
+    QwImagePixels pixels;
+    QwImageEditOptions options;
+    QwImageEdit *edit = NULL;
+    QwiProjectObj *project;
+    QwiHandle *handle;
+    QwStatus status;
+    QwiStatus geometry;
     size_t required;
-    uint8_t *copy;
 
     qwi__error_reset("qwi_from_rgba");
     if (out_project == NULL) {
@@ -205,12 +209,10 @@ QwiStatus qwi_from_rgba(QwiContext *context, uint32_t width, uint32_t height,
         return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "argument.null",
                          "rgba is NULL; pixels are borrowed but must be provided");
     }
-    status = qwi__check_geometry(context, width, height);
-    if (status != QWI_OK) {
-        return status;
+    geometry = qwi__check_geometry(context, width, height);
+    if (geometry != QWI_OK) {
+        return geometry;
     }
-    /* width and height are each <= max_dimension <= 32768 here, so the
-     * product cannot overflow size_t even on a 32-bit host. */
     required = (size_t)width * (size_t)height * 4u;
     if (size != required) {
         return qwi__fail(QWI_E_OUT_OF_RANGE, QWI_ERROR_OUT_OF_RANGE, "argument.size",
@@ -219,14 +221,35 @@ QwiStatus qwi_from_rgba(QwiContext *context, uint32_t width, uint32_t height,
                          (unsigned long long)size, (unsigned)width, (unsigned)height,
                          (unsigned long long)required);
     }
-    copy = (uint8_t *)malloc(required);
-    if (copy == NULL) {
-        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                         "out of memory copying %llu input bytes",
-                         (unsigned long long)required);
+    memset(&pixels, 0, sizeof(pixels));
+    pixels.pixels = (uint8_t *)rgba;
+    pixels.size = required;
+    pixels.stride = (size_t)width * 4u;
+    pixels.width = width;
+    pixels.height = height;
+    pixels.format = QWIMAGE_PIXEL_RGBA32;
+    qwimage_edit_options_init(&options);
+    qwi__edit_options(context, &options);
+    status = qwimage_edit_create_rgba_source(&pixels, &options,
+                                             (uint32_t)QWI_SOURCE_RGBA8, 0u, 0u, &edit);
+    if (status != QW_STATUS_OK) {
+        return qwi__edit_failure(status, "creating the project state");
     }
-    memcpy(copy, rgba, required);
-    return qwi__project_from_rgba_owned(context, width, height, copy, NULL, out_project);
+    project = (QwiProjectObj *)calloc(1u, sizeof(*project));
+    if (project == NULL) {
+        qwimage_edit_release(edit);
+        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                         "out of memory allocating the project record");
+    }
+    project->context = context;
+    project->edit = edit;
+    handle = qwi__handle_new(context, QWI_HANDLE_PROJECT, project);
+    if (handle == NULL) {
+        qwi__project_payload_free(project);
+        return qwi__last_status();
+    }
+    *out_project = (QwiProject *)handle;
+    return QWI_OK;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -701,7 +724,6 @@ static QwiStatus qwi_open_jpeg(QwiContext *context, const uint8_t *data, size_t 
     QwImagePixelsDecodeOptions options;
     QwStatus image_status;
     uint8_t *rgba = NULL;
-    QwiProvenance source;
     QwiStatus status;
 
     status = qwi_jpeg_inspect(context, data, size, &info);
@@ -763,11 +785,9 @@ static QwiStatus qwi_open_jpeg(QwiContext *context, const uint8_t *data, size_t 
     if (status != QWI_OK) {
         return status;
     }
-    source.format = (uint32_t)QWI_SOURCE_JPEG;
-    source.exif_orientation = info.exif_orientation;
-    source.metadata_discarded = info.metadata_discarded;
-    return qwi__project_from_rgba_owned(context, info.width, info.height, rgba, &source,
-                                        out_project);
+    return qwi__project_from_rgba_owned(context, info.width, info.height, rgba,
+                                        (uint32_t)QWI_SOURCE_JPEG, info.exif_orientation,
+                                        info.metadata_discarded, out_project);
 }
 
 QwiStatus qwi_open_bytes(QwiContext *context, const uint8_t *data, size_t size,
@@ -782,7 +802,6 @@ QwiStatus qwi_open_bytes(QwiContext *context, const uint8_t *data, size_t size,
     QwImagePixelsDecodeOptions options;
     QwStatus image_status;
     uint8_t *rgba = NULL;
-    QwiProvenance source;
 
     qwi__error_reset("qwi_open_bytes");
     if (out_project == NULL) {
@@ -857,10 +876,8 @@ QwiStatus qwi_open_bytes(QwiContext *context, const uint8_t *data, size_t size,
     if (status != QWI_OK) {
         return status;
     }
-    source.format = (uint32_t)QWI_SOURCE_PNG;
-    source.exif_orientation = 0u;
-    source.metadata_discarded = 0u;
-    return qwi__project_from_rgba_owned(context, width, height, rgba, &source, out_project);
+    return qwi__project_from_rgba_owned(context, width, height, rgba,
+                                        (uint32_t)QWI_SOURCE_PNG, 0u, 0u, out_project);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -883,6 +900,8 @@ QwiStatus qwi_snapshot(QwiProject *project, QwiSnapshot **out_snapshot)
 {
     QwiProjectObj *object;
     QwiSnapshotObj *snapshot;
+    QwImageEditSnapshot *image_snapshot = NULL;
+    QwStatus image_status;
     QwiHandle *handle;
 
     qwi__error_reset("qwi_snapshot");
@@ -895,14 +914,18 @@ QwiStatus qwi_snapshot(QwiProject *project, QwiSnapshot **out_snapshot)
     if (object == NULL) {
         return qwi__last_status();
     }
+    image_status = qwimage_edit_snapshot(object->edit, &image_snapshot);
+    if (image_status != QW_STATUS_OK) {
+        return qwi__edit_failure(image_status, "capturing a snapshot");
+    }
     snapshot = (QwiSnapshotObj *)calloc(1u, sizeof(*snapshot));
     if (snapshot == NULL) {
+        qwimage_edit_snapshot_release(image_snapshot);
         return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
                          "out of memory allocating the snapshot record");
     }
-    snapshot->state = object->current;
     snapshot->context = object->context;
-    qwi__state_ref(snapshot->state);
+    snapshot->snapshot = image_snapshot;
     handle = qwi__handle_new(object->context, QWI_HANDLE_SNAPSHOT, snapshot);
     if (handle == NULL) {
         qwi__snapshot_payload_free(snapshot);
@@ -916,24 +939,23 @@ QwiStatus qwi_snapshot(QwiProject *project, QwiSnapshot **out_snapshot)
 /* Instance listing                                                          */
 /* ------------------------------------------------------------------------- */
 
-static void qwi_fill_instance_info(QwiInstanceInfo *out, const QwiPlacement *placement)
+static void qwi_fill_instance_info(QwiInstanceInfo *out, const QwImageEditInstanceInfo *image)
 {
     memset(out, 0, sizeof(*out));
     out->struct_size = (uint32_t)sizeof(*out);
     out->reserved = 0u;
-    qwi__copy_cstr(out->id, sizeof(out->id), placement->id);
-    qwi__copy_cstr(out->resource, sizeof(out->resource),
-                   placement->resource != NULL ? placement->resource->id : "");
-    out->x = placement->x;
-    out->y = placement->y;
-    out->order = placement->order;
+    qwi__copy_cstr(out->id, sizeof(out->id), image->id);
+    qwi__copy_cstr(out->resource, sizeof(out->resource), image->resource);
+    out->x = image->x;
+    out->y = image->y;
+    out->order = image->order;
 }
 
 QwiStatus qwi_list_instances(const QwiSnapshot *snapshot, QwiInstanceInfo *out_instances,
                              size_t capacity, size_t *out_count)
 {
     QwiSnapshotObj *object;
-    uint32_t count;
+    uint32_t count = 0u;
     uint32_t index;
 
     qwi__error_reset("qwi_list_instances");
@@ -946,7 +968,10 @@ QwiStatus qwi_list_instances(const QwiSnapshot *snapshot, QwiInstanceInfo *out_i
     if (object == NULL) {
         return qwi__last_status();
     }
-    count = object->state->placement_count;
+    if (qwimage_edit_snapshot_instance_count(object->snapshot, &count) != QW_STATUS_OK) {
+        return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                         "snapshot instance count is unavailable");
+    }
     if (out_instances == NULL) {
         if (capacity != 0u) {
             return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT,
@@ -966,71 +991,56 @@ QwiStatus qwi_list_instances(const QwiSnapshot *snapshot, QwiInstanceInfo *out_i
                          (unsigned long long)capacity, (unsigned)count, (unsigned)count);
     }
     for (index = 0u; index < count; index++) {
-        qwi_fill_instance_info(&out_instances[index], &object->state->placements[index]);
+        QwImageEditInstanceInfo image;
+        if (qwimage_edit_snapshot_instance(object->snapshot, index, &image) != QW_STATUS_OK) {
+            return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                             "snapshot instance %u is unavailable", (unsigned)index);
+        }
+        qwi_fill_instance_info(&out_instances[index], &image);
     }
     *out_count = (size_t)count;
     return QWI_OK;
 }
 
 /* ------------------------------------------------------------------------- */
-/* Undo history and atomic edit commit                                       */
+/* Edit helpers                                                              */
 /* ------------------------------------------------------------------------- */
 
-/* Record `previous` for undo.  Takes ownership of the caller's reference only
- * on success.  When the history is full the oldest state is discarded. */
-static QwiStatus qwi_undo_push(QwiProjectObj *project, QwiState *previous)
+static QwiStatus qwi__snapshot_take(const QwiProjectObj *object,
+                                    QwImageEditSnapshot **out_snapshot)
 {
-    uint32_t depth_limit = (uint32_t)project->context->max_undo_depth;
-
-    if (project->undo_count == project->undo_capacity) {
-        if (project->undo_count == depth_limit) {
-            /* Discard the oldest entry (index 0); count and capacity stay. */
-            qwi__state_unref(project->undo[0]);
-            if (project->undo_count > 1u) {
-                memmove(project->undo, project->undo + 1,
-                        (size_t)(project->undo_count - 1u) * sizeof(QwiState *));
-            }
-            project->undo[project->undo_count - 1u] = previous;
-            return QWI_OK;
-        }
-        {
-            uint32_t new_capacity =
-                project->undo_capacity == 0u ? 8u : project->undo_capacity * 2u;
-            QwiState **grown;
-
-            if (new_capacity > depth_limit) {
-                new_capacity = depth_limit;
-            }
-            if (new_capacity > project->undo_capacity) {
-                grown = (QwiState **)realloc(project->undo,
-                                             (size_t)new_capacity * sizeof(QwiState *));
-                if (grown == NULL) {
-                    return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                                     "out of memory growing the undo history to %u entries",
-                                     (unsigned)new_capacity);
-                }
-                project->undo = grown;
-                project->undo_capacity = new_capacity;
-            }
-        }
+    QwStatus status = qwimage_edit_snapshot(object->edit, out_snapshot);
+    if (status != QW_STATUS_OK) {
+        return qwi__edit_failure(status, "reading the current state");
     }
-    project->undo[project->undo_count++] = previous;
     return QWI_OK;
 }
 
-/* Atomically publish `next_state` (ownership transferred).  On failure
- * `next_state` is released and the project is unchanged. */
-static QwiStatus qwi_commit_edit(QwiProjectObj *project, QwiState *next_state)
+static QwiStatus qwi__find_instance(const QwImageEditSnapshot *snapshot,
+                                    const char *instance_id,
+                                    QwImageEditInstanceInfo *out_info)
 {
-    QwiState *previous = project->current;
-    QwiStatus status = qwi_undo_push(project, previous);
+    uint32_t count = 0u;
+    uint32_t index;
 
-    if (status != QWI_OK) {
-        qwi__state_unref(next_state);
-        return status;
+    if (qwimage_edit_snapshot_instance_count(snapshot, &count) != QW_STATUS_OK) {
+        return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                         "snapshot instance count is unavailable");
     }
-    project->current = next_state;
-    return QWI_OK;
+    for (index = 0u; index < count; index++) {
+        QwImageEditInstanceInfo info;
+        if (qwimage_edit_snapshot_instance(snapshot, index, &info) != QW_STATUS_OK) {
+            return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                             "snapshot instance %u is unavailable", (unsigned)index);
+        }
+        if (strcmp(info.id, instance_id) == 0) {
+            if (out_info != NULL) {
+                *out_info = info;
+            }
+            return QWI_OK;
+        }
+    }
+    return QWI_E_NOT_FOUND;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1041,20 +1051,17 @@ QwiStatus qwi_duplicate(QwiProject *project, const char *instance_id, int64_t x,
                         QwiInstanceInfo *out_instance)
 {
     QwiProjectObj *object;
-    QwiState *current;
-    QwiState *next = NULL;
-    QwiResource *resource;
-    QwiPlacement *grown;
-    QwiPlacement *added;
-    uint32_t index;
-    uint32_t target = UINT32_MAX;
+    QwImageEditSnapshot *snapshot = NULL;
+    QwImageEditCanvasInfo canvas;
+    QwImageEditInstanceInfo target_info;
+    QwImageEditInstanceInfo last_info;
+    QwImageEditInstanceInfo added;
     uint64_t right;
     uint64_t bottom;
     uint32_t new_width;
     uint32_t new_height;
-    int64_t max_order;
-    char base_id[QWI_ID_MAX];
     QwiStatus status;
+    QwStatus image_status;
 
     qwi__error_reset("qwi_duplicate");
     if (out_instance != NULL) {
@@ -1068,44 +1075,53 @@ QwiStatus qwi_duplicate(QwiProject *project, const char *instance_id, int64_t x,
         return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT, "argument.null",
                          "instance_id is NULL");
     }
-    current = object->current;
-    for (index = 0u; index < current->placement_count; index++) {
-        if (strcmp(current->placements[index].id, instance_id) == 0) {
-            target = index;
-            break;
-        }
+    status = qwi__snapshot_take(object, &snapshot);
+    if (status != QWI_OK) {
+        return status;
     }
-    if (target == UINT32_MAX) {
+    if (qwimage_edit_snapshot_info(snapshot, &canvas) != QW_STATUS_OK) {
+        qwimage_edit_snapshot_release(snapshot);
+        return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                         "snapshot canvas info is unavailable");
+    }
+    status = qwi__find_instance(snapshot, instance_id, &target_info);
+    if (status == QWI_E_NOT_FOUND) {
+        qwimage_edit_snapshot_release(snapshot);
         return qwi__fail(QWI_E_NOT_FOUND, QWI_ERROR_NOT_FOUND, "instance.not_found",
                          "no instance with id \"%.96s\" exists in the current state",
                          instance_id);
     }
+    if (status != QWI_OK) {
+        qwimage_edit_snapshot_release(snapshot);
+        return status;
+    }
     if (x < 0 || y < 0) {
+        qwimage_edit_snapshot_release(snapshot);
         return qwi__fail(QWI_E_OUT_OF_RANGE, QWI_ERROR_OUT_OF_RANGE, "geometry.negative",
                          "duplicate position must be non-negative (got x=%lld, y=%lld); "
                          "negative coordinates are never clamped",
                          (long long)x, (long long)y);
     }
-    resource = current->placements[target].resource;
-    if (current->placement_count >= object->context->max_instances) {
+    if (canvas.instance_count >= object->context->max_instances) {
+        uint32_t count = canvas.instance_count;
+        qwimage_edit_snapshot_release(snapshot);
         return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "limit.instance_count",
                          "cannot add another instance: %u already exist and max_instances is %u",
-                         (unsigned)current->placement_count,
-                         (unsigned)object->context->max_instances);
+                         (unsigned)count, (unsigned)object->context->max_instances);
     }
-    /* x and y are non-negative int64.  Reject any offset that cannot be
-     * represented together with the resource extent as a uint64. */
-    if ((uint64_t)x > (uint64_t)INT64_MAX - (uint64_t)resource->width ||
-        (uint64_t)y > (uint64_t)INT64_MAX - (uint64_t)resource->height) {
+    if ((uint64_t)x > (uint64_t)INT64_MAX - (uint64_t)target_info.width ||
+        (uint64_t)y > (uint64_t)INT64_MAX - (uint64_t)target_info.height) {
+        qwimage_edit_snapshot_release(snapshot);
         return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "geometry.overflow",
                          "duplicate position (%lld, %lld) overflows the supported pixel "
                          "coordinate range",
                          (long long)x, (long long)y);
     }
-    right = (uint64_t)x + (uint64_t)resource->width;
-    bottom = (uint64_t)y + (uint64_t)resource->height;
+    right = (uint64_t)x + (uint64_t)target_info.width;
+    bottom = (uint64_t)y + (uint64_t)target_info.height;
     if (right > (uint64_t)object->context->max_dimension ||
         bottom > (uint64_t)object->context->max_dimension) {
+        qwimage_edit_snapshot_release(snapshot);
         return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "limit.dimension",
                          "duplicate at (%lld, %lld) would extend the canvas to %llux%llu, "
                          "above the configured max_dimension of %u",
@@ -1113,9 +1129,10 @@ QwiStatus qwi_duplicate(QwiProject *project, const char *instance_id, int64_t x,
                          (unsigned long long)bottom,
                          (unsigned)object->context->max_dimension);
     }
-    new_width = current->width > (uint32_t)right ? current->width : (uint32_t)right;
-    new_height = current->height > (uint32_t)bottom ? current->height : (uint32_t)bottom;
+    new_width = canvas.width > (uint32_t)right ? canvas.width : (uint32_t)right;
+    new_height = canvas.height > (uint32_t)bottom ? canvas.height : (uint32_t)bottom;
     if ((uint64_t)new_width * (uint64_t)new_height > object->context->max_pixels) {
+        qwimage_edit_snapshot_release(snapshot);
         return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "limit.pixels",
                          "duplicate would grow the canvas to %ux%u = %llu pixels, above the "
                          "configured max_pixels of %llu",
@@ -1123,59 +1140,31 @@ QwiStatus qwi_duplicate(QwiProject *project, const char *instance_id, int64_t x,
                          (unsigned long long)((uint64_t)new_width * (uint64_t)new_height),
                          (unsigned long long)object->context->max_pixels);
     }
-    max_order = current->placements[current->placement_count - 1u].order;
-    if (max_order == INT64_MAX) {
+    if (qwimage_edit_snapshot_instance(snapshot, canvas.instance_count - 1u,
+                                       &last_info) != QW_STATUS_OK) {
+        qwimage_edit_snapshot_release(snapshot);
+        return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                         "snapshot last instance is unavailable");
+    }
+    if (last_info.order == INT64_MAX) {
+        qwimage_edit_snapshot_release(snapshot);
         return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "geometry.overflow",
                          "the maximum paint order is already INT64_MAX; cannot append an "
                          "instance after it");
     }
+    qwimage_edit_snapshot_release(snapshot);
 
-    next = qwi__state_clone(current);
-    if (next == NULL) {
-        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                         "out of memory cloning the project state for duplicate");
+    image_status = qwimage_edit_duplicate(object->edit, instance_id, x, y, &added);
+    if (image_status == QW_STATUS_ERR_INVALID_ARGUMENT) {
+        return qwi__fail(QWI_E_NOT_FOUND, QWI_ERROR_NOT_FOUND, "instance.not_found",
+                         "no instance with id \"%.96s\" exists in the current state",
+                         instance_id);
     }
-    grown = (QwiPlacement *)realloc(
-        next->placements, (size_t)(next->placement_count + 1u) * sizeof(QwiPlacement));
-    if (grown == NULL) {
-        qwi__state_unref(next);
-        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                         "out of memory growing the placement array for duplicate");
+    if (image_status != QW_STATUS_OK) {
+        return qwi__edit_failure(image_status, "duplicating an instance");
     }
-    next->placements = grown;
-    next->width = new_width;
-    next->height = new_height;
-    added = &next->placements[next->placement_count];
-    memset(added, 0, sizeof(*added));
-
-    /* Contract-visible ids: duplicating "first" yields "second" when free;
-     * other sources yield "<id>-copy".  The name is only a project-local
-     * string; uniqueness is enforced against every existing id. */
-    if (strcmp(instance_id, "first") == 0) {
-        qwi__copy_cstr(base_id, sizeof(base_id), "second");
-    } else {
-        size_t keep = strlen(instance_id);
-        if (keep > (size_t)(QWI_ID_MAX - 1) - 5u) {
-            keep = (size_t)(QWI_ID_MAX - 1) - 5u;
-        }
-        memcpy(base_id, instance_id, keep);
-        memcpy(base_id + keep, "-copy", 6u);
-    }
-    qwi__state_unique_id(next, base_id, added->id);
-    added->resource = resource;
-    qwi__resource_ref(resource);
-    added->x = x;
-    added->y = y;
-    added->order = max_order + 1;
-    next->placement_count++;
-
-    status = qwi_commit_edit(object, next);
-    if (status != QWI_OK) {
-        return status;
-    }
-    /* `added` now belongs to the populated state; safe to read. */
     if (out_instance != NULL) {
-        qwi_fill_instance_info(out_instance, added);
+        qwi_fill_instance_info(out_instance, &added);
     }
     return QWI_OK;
 }
@@ -1184,45 +1173,13 @@ QwiStatus qwi_duplicate(QwiProject *project, const char *instance_id, int64_t x,
 /* Grayscale                                                                 */
 /* ------------------------------------------------------------------------- */
 
-/*
- * Exact integer sample-space luma rule shared with Quirewise::Pixel's
- * documented GRAY8 conversion:
- *     Y = (77*R + 150*G + 29*B + 128) >> 8
- * R, G and B become Y; A is copied unchanged.  No premultiplication, no
- * colour management, no dithering.
- */
-static void qwi_grayscale_rgba(const uint8_t *source, uint8_t *target, size_t pixel_count)
-{
-    size_t index;
-
-    for (index = 0u; index < pixel_count; index++) {
-        const uint8_t *s = source + index * 4u;
-        uint8_t *t = target + index * 4u;
-        unsigned int red = s[0];
-        unsigned int green = s[1];
-        unsigned int blue = s[2];
-        unsigned int grey = (77u * red + 150u * green + 29u * blue + 128u) >> 8;
-
-        t[0] = (uint8_t)grey;
-        t[1] = (uint8_t)grey;
-        t[2] = (uint8_t)grey;
-        t[3] = s[3];
-    }
-}
-
 QwiStatus qwi_apply(QwiProject *project, const char *instance_id, QwiOperation operation)
 {
     QwiProjectObj *object;
-    QwiState *current;
-    QwiState *next = NULL;
-    QwiResource *source_resource;
-    QwiResource *grey_resource = NULL;
-    uint8_t *grey_rgba;
-    uint32_t index;
-    uint32_t target = UINT32_MAX;
-    char base_id[QWI_ID_MAX];
-    char new_id[QWI_ID_MAX];
+    QwImageEditSnapshot *snapshot = NULL;
+    QwImageEditInstanceInfo info;
     QwiStatus status;
+    QwStatus image_status;
 
     qwi__error_reset("qwi_apply");
     object = (QwiProjectObj *)qwi__resolve_handle(project, QWI_HANDLE_PROJECT);
@@ -1238,61 +1195,28 @@ QwiStatus qwi_apply(QwiProject *project, const char *instance_id, QwiOperation o
                          "unknown image operation value %d (supported: grayscale)",
                          (int)operation);
     }
-    current = object->current;
-    for (index = 0u; index < current->placement_count; index++) {
-        if (strcmp(current->placements[index].id, instance_id) == 0) {
-            target = index;
-            break;
-        }
+    status = qwi__snapshot_take(object, &snapshot);
+    if (status != QWI_OK) {
+        return status;
     }
-    if (target == UINT32_MAX) {
+    status = qwi__find_instance(snapshot, instance_id, &info);
+    qwimage_edit_snapshot_release(snapshot);
+    if (status == QWI_E_NOT_FOUND) {
         return qwi__fail(QWI_E_NOT_FOUND, QWI_ERROR_NOT_FOUND, "instance.not_found",
                          "no instance with id \"%.96s\" exists in the current state",
                          instance_id);
     }
-    source_resource = current->placements[target].resource;
-    grey_rgba = (uint8_t *)malloc(source_resource->size);
-    if (grey_rgba == NULL) {
-        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                         "out of memory allocating a grayscale resource of %llu bytes",
-                         (unsigned long long)source_resource->size);
-    }
-    qwi_grayscale_rgba(source_resource->rgba, grey_rgba,
-                       (size_t)source_resource->width * (size_t)source_resource->height);
-
-    /* Derive a new unique resource id: "<instance>-gray", then -2, ... . */
-    {
-        static const char suffix[] = "-gray";
-        size_t keep = strlen(instance_id);
-        if (keep > (size_t)(QWI_ID_MAX - 1) - (sizeof(suffix) - 1u)) {
-            keep = (size_t)(QWI_ID_MAX - 1) - (sizeof(suffix) - 1u);
-        }
-        memcpy(base_id, instance_id, keep);
-        memcpy(base_id + keep, suffix, sizeof(suffix));
-    }
-    qwi__state_unique_id(current, base_id, new_id);
-    grey_resource =
-        qwi__resource_new(new_id, source_resource->width, source_resource->height, grey_rgba);
-    if (grey_resource == NULL) {
-        free(grey_rgba);
-        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                         "out of memory allocating the grayscale resource record");
-    }
-
-    next = qwi__state_clone(current);
-    if (next == NULL) {
-        qwi__resource_unref(grey_resource);
-        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                         "out of memory cloning the project state for grayscale");
-    }
-    /* Rebind ONLY the selected placement; every other placement keeps its
-     * existing resource reference (and therefore its sharing). */
-    qwi__resource_unref(next->placements[target].resource);
-    next->placements[target].resource = grey_resource;
-
-    status = qwi_commit_edit(object, next);
     if (status != QWI_OK) {
         return status;
+    }
+    image_status = qwimage_edit_apply_grayscale(object->edit, instance_id);
+    if (image_status == QW_STATUS_ERR_INVALID_ARGUMENT) {
+        return qwi__fail(QWI_E_NOT_FOUND, QWI_ERROR_NOT_FOUND, "instance.not_found",
+                         "no instance with id \"%.96s\" exists in the current state",
+                         instance_id);
+    }
+    if (image_status != QW_STATUS_OK) {
+        return qwi__edit_failure(image_status, "applying grayscale");
     }
     return QWI_OK;
 }
@@ -1304,264 +1228,98 @@ QwiStatus qwi_apply(QwiProject *project, const char *instance_id, QwiOperation o
 QwiStatus qwi_undo(QwiProject *project)
 {
     QwiProjectObj *object;
+    QwStatus status;
 
     qwi__error_reset("qwi_undo");
     object = (QwiProjectObj *)qwi__resolve_handle(project, QWI_HANDLE_PROJECT);
     if (object == NULL) {
         return qwi__last_status();
     }
-    if (object->undo_count == 0u) {
+    status = qwimage_edit_undo(object->edit);
+    if (status == QW_STATUS_ERR_EMPTY) {
         return qwi__fail(QWI_E_STATE, QWI_ERROR_STATE, "undo.empty",
                          "undo history is empty; the project is at its initial state");
     }
-    qwi__state_unref(object->current);
-    object->undo_count--;
-    object->current = object->undo[object->undo_count];
-    object->undo[object->undo_count] = NULL;
+    if (status != QW_STATUS_OK) {
+        return qwi__edit_failure(status, "undoing the last edit");
+    }
     return QWI_OK;
 }
 
 /* ------------------------------------------------------------------------- */
-/* M3 canvas transforms: crop, clockwise right-angle rotate, rational scale  */
+/* Crop, quarter-turn rotate, rational scale                                 */
 /* ------------------------------------------------------------------------- */
 
-typedef struct QwiResourceMapEntry {
-    const QwiResource *source;
-    QwiResource *created; /* owned reference while the transform is being built */
-} QwiResourceMapEntry;
-
-static void qwi_map_cleanup(QwiState *next, QwiResourceMapEntry *map, uint32_t map_count)
+static uint64_t qwi_scale_dimension_sdk(uint64_t value, uint64_t numerator,
+                                        uint64_t denominator)
 {
-    uint32_t index;
+    uint64_t scaled = (value * numerator + denominator / 2u) / denominator;
 
-    if (next != NULL) {
-        qwi__state_unref(next);
-    }
-    if (map != NULL) {
-        for (index = 0u; index < map_count; index++) {
-            qwi__resource_unref(map[index].created);
-        }
-        free(map);
-    }
-}
-
-typedef struct QwiCropEntry {
-    const QwiResource *source;
-    uint32_t left;
-    uint32_t top;
-    uint32_t width;
-    uint32_t height;
-    QwiResource *created; /* owned reference while the transform is being built */
-} QwiCropEntry;
-
-static void qwi_crop_cleanup(QwiState *next, QwiCropEntry *entries, uint32_t entry_count)
-{
-    uint32_t index;
-
-    if (next != NULL) {
-        qwi__state_unref(next);
-    }
-    if (entries != NULL) {
-        for (index = 0u; index < entry_count; index++) {
-            qwi__resource_unref(entries[index].created);
-        }
-        free(entries);
-    }
+    return scaled == 0u ? 1u : scaled;
 }
 
 QwiStatus qwi_crop(QwiProject *project, int64_t x, int64_t y, uint32_t width, uint32_t height)
 {
     QwiProjectObj *object;
-    QwiState *current;
-    QwiState *next = NULL;
-    QwiCropEntry *entries = NULL;
-    uint32_t entry_count = 0u;
-    uint32_t index;
+    QwImageEditSnapshot *snapshot = NULL;
+    QwImageEditCanvasInfo canvas;
     QwiStatus status;
+    QwStatus image_status;
 
     qwi__error_reset("qwi_crop");
     object = (QwiProjectObj *)qwi__resolve_handle(project, QWI_HANDLE_PROJECT);
     if (object == NULL) {
         return qwi__last_status();
     }
-    current = object->current;
     if (x < 0 || y < 0 || width == 0u || height == 0u) {
         return qwi__fail(QWI_E_OUT_OF_RANGE, QWI_ERROR_OUT_OF_RANGE, "crop.region",
                          "crop rectangle origin (%lld, %lld) and size %ux%u must have a "
                          "non-negative origin and positive width and height",
                          (long long)x, (long long)y, (unsigned)width, (unsigned)height);
     }
-    if ((uint64_t)x + (uint64_t)width > (uint64_t)current->width ||
-        (uint64_t)y + (uint64_t)height > (uint64_t)current->height) {
+    status = qwi__snapshot_take(object, &snapshot);
+    if (status != QWI_OK) {
+        return status;
+    }
+    if (qwimage_edit_snapshot_info(snapshot, &canvas) != QW_STATUS_OK) {
+        qwimage_edit_snapshot_release(snapshot);
+        return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                         "snapshot canvas info is unavailable");
+    }
+    if ((uint64_t)x + (uint64_t)width > (uint64_t)canvas.width ||
+        (uint64_t)y + (uint64_t)height > (uint64_t)canvas.height) {
+        qwimage_edit_snapshot_release(snapshot);
         return qwi__fail(QWI_E_OUT_OF_RANGE, QWI_ERROR_OUT_OF_RANGE, "crop.out_of_bounds",
                          "crop rectangle origin (%lld, %lld) with size %ux%u extends outside "
                          "the %ux%u canvas; out-of-canvas crops are rejected, never clamped",
                          (long long)x, (long long)y, (unsigned)width, (unsigned)height,
-                         (unsigned)current->width, (unsigned)current->height);
+                         (unsigned)canvas.width, (unsigned)canvas.height);
     }
+    qwimage_edit_snapshot_release(snapshot);
     status = qwi__check_geometry(object->context, width, height);
     if (status != QWI_OK) {
         return status;
     }
-
-    next = qwi__state_new(current->canvas_id, width, height);
-    if (next == NULL) {
-        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                         "out of memory allocating the cropped project state");
+    image_status = qwimage_edit_crop(object->edit, x, y, width, height);
+    if (image_status == QW_STATUS_ERR_INVALID_ARGUMENT) {
+        return qwi__fail(QWI_E_OUT_OF_RANGE, QWI_ERROR_OUT_OF_RANGE, "crop.region",
+                         "crop rectangle is invalid");
     }
-    next->source = current->source;
-    if (current->placement_count > 0u) {
-        next->placements =
-            (QwiPlacement *)calloc((size_t)current->placement_count, sizeof(QwiPlacement));
-        entries = (QwiCropEntry *)calloc((size_t)current->placement_count, sizeof(QwiCropEntry));
-        if (next->placements == NULL || entries == NULL) {
-            qwi_crop_cleanup(next, entries, 0u);
-            return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                             "out of memory allocating placement/clip records for crop");
-        }
+    if (image_status != QW_STATUS_OK) {
+        return qwi__edit_failure(image_status, "cropping the project");
     }
-
-    for (index = 0u; index < current->placement_count; index++) {
-        const QwiPlacement *old = &current->placements[index];
-        const QwiResource *resource = old->resource;
-        const int64_t px = old->x;
-        const int64_t py = old->y;
-        const int64_t pw = (int64_t)resource->width;
-        const int64_t ph = (int64_t)resource->height;
-        int64_t ix0;
-        int64_t iy0;
-        int64_t ix1;
-        int64_t iy1;
-        int64_t nx;
-        int64_t ny;
-        int64_t nw;
-        int64_t nh;
-        QwiPlacement *placed;
-        QwiResource *use = NULL;
-
-        ix0 = px > x ? px : x;
-        iy0 = py > y ? py : y;
-        ix1 = px + pw < x + (int64_t)width ? px + pw : x + (int64_t)width;
-        iy1 = py + ph < y + (int64_t)height ? py + ph : y + (int64_t)height;
-        if (ix0 >= ix1 || iy0 >= iy1) {
-            continue; /* wholly outside the crop rectangle: dropped */
-        }
-        nx = ix0 - x;
-        ny = iy0 - y;
-        nw = ix1 - ix0;
-        nh = iy1 - iy0;
-
-        /* Append the placement first so derived resource ids are also checked
-         * against this placement's instance id.  It is sorted by order because
-         * the old placements are sorted and orders are kept. */
-        placed = &next->placements[next->placement_count++];
-        memset(placed, 0, sizeof(*placed));
-        qwi__copy_cstr(placed->id, sizeof(placed->id), old->id);
-        placed->x = nx;
-        placed->y = ny;
-        placed->order = old->order;
-
-        if (nw == pw && nh == ph) {
-            /* Wholly inside: keep the exact same resource object (sharing). */
-            qwi__resource_ref((QwiResource *)resource);
-            placed->resource = (QwiResource *)resource;
-            continue;
-        }
-        {
-            const uint32_t left = (uint32_t)(ix0 - px);
-            const uint32_t top = (uint32_t)(iy0 - py);
-            const uint32_t w = (uint32_t)nw;
-            const uint32_t h = (uint32_t)nh;
-            uint32_t search;
-
-            for (search = 0u; search < entry_count; search++) {
-                if (entries[search].source == resource && entries[search].left == left &&
-                    entries[search].top == top && entries[search].width == w &&
-                    entries[search].height == h) {
-                    use = entries[search].created;
-                    break;
-                }
-            }
-            if (use == NULL) {
-                const size_t row_bytes = (size_t)w * 4u;
-                const size_t total = row_bytes * (size_t)h;
-                uint8_t *pixels = (uint8_t *)malloc(total);
-                char suffix[64];
-                char base_id[QWI_ID_MAX];
-                char new_id[QWI_ID_MAX];
-                int written;
-                size_t suffix_length;
-                size_t keep;
-                size_t old_length;
-                uint32_t row;
-
-                if (pixels == NULL) {
-                    qwi_crop_cleanup(next, entries, entry_count);
-                    return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                                     "out of memory allocating a %ux%u cropped resource "
-                                     "(%llu bytes)",
-                                     (unsigned)w, (unsigned)h, (unsigned long long)total);
-                }
-                for (row = 0u; row < h; row++) {
-                    const size_t source_offset =
-                        (((size_t)top + (size_t)row) * (size_t)resource->width + (size_t)left) *
-                        4u;
-                    memcpy(pixels + (size_t)row * row_bytes, resource->rgba + source_offset,
-                           row_bytes);
-                }
-                written = snprintf(suffix, sizeof(suffix), "-crop-%u-%u-%u-%u", (unsigned)left,
-                                   (unsigned)top, (unsigned)w, (unsigned)h);
-                suffix_length = written > 0 ? (size_t)written : 0u;
-                if (written < 0 || suffix_length >= (size_t)(QWI_ID_MAX - 1)) {
-                    free(pixels);
-                    qwi_crop_cleanup(next, entries, entry_count);
-                    return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.invariant",
-                                     "derived crop resource id suffix did not fit");
-                }
-                keep = (size_t)(QWI_ID_MAX - 1) - suffix_length;
-                old_length = strlen(resource->id);
-                if (old_length < keep) {
-                    keep = old_length;
-                }
-                memcpy(base_id, resource->id, keep);
-                memcpy(base_id + keep, suffix, suffix_length + 1u);
-                qwi__state_unique_id(next, base_id, new_id);
-                use = qwi__resource_new(new_id, w, h, pixels);
-                if (use == NULL) {
-                    free(pixels);
-                    qwi_crop_cleanup(next, entries, entry_count);
-                    return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                                     "out of memory allocating the cropped resource record");
-                }
-                entries[entry_count].source = resource;
-                entries[entry_count].left = left;
-                entries[entry_count].top = top;
-                entries[entry_count].width = w;
-                entries[entry_count].height = h;
-                entries[entry_count].created = use;
-                entry_count++;
-            }
-            qwi__resource_ref(use);
-            placed->resource = use;
-        }
-    }
-
-    status = qwi_commit_edit(object, next);
-    qwi_crop_cleanup(NULL, entries, entry_count);
-    return status;
+    return QWI_OK;
 }
 
 QwiStatus qwi_rotate(QwiProject *project, uint32_t quarter_turns)
 {
     QwiProjectObj *object;
-    QwiState *current;
-    QwiState *next = NULL;
-    QwiResourceMapEntry *map = NULL;
-    uint32_t map_count = 0u;
+    QwImageEditSnapshot *snapshot = NULL;
+    QwImageEditCanvasInfo canvas;
     uint32_t new_width;
     uint32_t new_height;
-    uint32_t index;
     QwiStatus status;
+    QwStatus image_status;
 
     qwi__error_reset("qwi_rotate");
     object = (QwiProjectObj *)qwi__resolve_handle(project, QWI_HANDLE_PROJECT);
@@ -1574,144 +1332,217 @@ QwiStatus qwi_rotate(QwiProject *project, uint32_t quarter_turns)
                          "(0 and values above 3 are rejected)",
                          (unsigned)quarter_turns);
     }
-    current = object->current;
-    if (quarter_turns == 2u) {
-        new_width = current->width;
-        new_height = current->height;
-    } else {
-        new_width = current->height;
-        new_height = current->width;
+    status = qwi__snapshot_take(object, &snapshot);
+    if (status != QWI_OK) {
+        return status;
     }
+    if (qwimage_edit_snapshot_info(snapshot, &canvas) != QW_STATUS_OK) {
+        qwimage_edit_snapshot_release(snapshot);
+        return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                         "snapshot canvas info is unavailable");
+    }
+    if (quarter_turns == 2u) {
+        new_width = canvas.width;
+        new_height = canvas.height;
+    } else {
+        new_width = canvas.height;
+        new_height = canvas.width;
+    }
+    qwimage_edit_snapshot_release(snapshot);
     status = qwi__check_geometry(object->context, new_width, new_height);
     if (status != QWI_OK) {
         return status;
     }
-
-    next = qwi__state_new(current->canvas_id, new_width, new_height);
-    if (next == NULL) {
-        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                         "out of memory allocating the rotated project state");
+    image_status = qwimage_edit_rotate(object->edit, quarter_turns);
+    if (image_status == QW_STATUS_ERR_INVALID_ARGUMENT) {
+        return qwi__fail(QWI_E_OUT_OF_RANGE, QWI_ERROR_OUT_OF_RANGE, "rotate.quarters",
+                         "quarter_turns must be 1, 2 or 3");
     }
-    next->source = current->source;
-    if (current->placement_count > 0u) {
-        next->placements =
-            (QwiPlacement *)calloc((size_t)current->placement_count, sizeof(QwiPlacement));
-        map = (QwiResourceMapEntry *)calloc((size_t)current->placement_count,
-                                            sizeof(QwiResourceMapEntry));
-        if (next->placements == NULL || map == NULL) {
-            qwi_map_cleanup(next, map, 0u);
-            return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                             "out of memory allocating rotation records");
-        }
+    if (image_status != QW_STATUS_OK) {
+        return qwi__edit_failure(image_status, "rotating the project");
     }
-
-    for (index = 0u; index < current->placement_count; index++) {
-        const QwiPlacement *old = &current->placements[index];
-        const QwiResource *resource = old->resource;
-        const uint32_t w = resource->width;
-        const uint32_t h = resource->height;
-        const uint32_t rw = quarter_turns == 2u ? w : h;
-        const uint32_t rh = quarter_turns == 2u ? h : w;
-        QwiResource *rotated = NULL;
-        QwiPlacement *placed;
-        uint32_t search;
-        uint32_t ny;
-        uint32_t nx;
-
-        for (search = 0u; search < map_count; search++) {
-            if (map[search].source == resource) {
-                rotated = map[search].created;
-                break;
-            }
-        }
-        if (rotated == NULL) {
-            uint8_t *pixels = (uint8_t *)malloc((size_t)rw * (size_t)rh * 4u);
-            if (pixels == NULL) {
-                qwi_map_cleanup(next, map, map_count);
-                return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                                 "out of memory allocating a %ux%u rotated resource",
-                                 (unsigned)rw, (unsigned)rh);
-            }
-            for (ny = 0u; ny < rh; ny++) {
-                for (nx = 0u; nx < rw; nx++) {
-                    size_t old_index;
-                    if (quarter_turns == 1u) {
-                        old_index = (size_t)(h - 1u - nx) * (size_t)w + (size_t)ny;
-                    } else if (quarter_turns == 2u) {
-                        old_index = (size_t)(h - 1u - ny) * (size_t)w + (size_t)(w - 1u - nx);
-                    } else {
-                        old_index = (size_t)nx * (size_t)w + (size_t)(w - 1u - ny);
-                    }
-                    memcpy(pixels + ((size_t)ny * (size_t)rw + (size_t)nx) * 4u,
-                           resource->rgba + old_index * 4u, 4u);
-                }
-            }
-            rotated = qwi__resource_new(resource->id, rw, rh, pixels);
-            if (rotated == NULL) {
-                free(pixels);
-                qwi_map_cleanup(next, map, map_count);
-                return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                                 "out of memory allocating the rotated resource record");
-            }
-            map[map_count].source = resource;
-            map[map_count].created = rotated;
-            map_count++;
-        }
-        qwi__resource_ref(rotated);
-        placed = &next->placements[next->placement_count++];
-        memset(placed, 0, sizeof(*placed));
-        qwi__copy_cstr(placed->id, sizeof(placed->id), old->id);
-        placed->order = old->order;
-        placed->resource = rotated;
-        if (quarter_turns == 1u) {
-            placed->x = (int64_t)current->height - old->y - (int64_t)h;
-            placed->y = old->x;
-        } else if (quarter_turns == 2u) {
-            placed->x = (int64_t)current->width - old->x - (int64_t)w;
-            placed->y = (int64_t)current->height - old->y - (int64_t)h;
-        } else {
-            placed->x = old->y;
-            placed->y = (int64_t)current->width - old->x - (int64_t)w;
-        }
-    }
-
-    status = qwi_commit_edit(object, next);
-    qwi_map_cleanup(NULL, map, map_count);
-    return status;
+    return QWI_OK;
 }
 
-static uint64_t qwi_scale_dimension(uint64_t value, uint64_t numerator, uint64_t denominator)
+void qwi_rotate_angle_params_init(QwiRotateAngleParams *params)
 {
-    uint64_t scaled = (value * numerator + denominator / 2u) / denominator;
-
-    return scaled == 0u ? 1u : scaled;
+    if (params == NULL) {
+        return;
+    }
+    memset(params, 0, sizeof(*params));
+    params->struct_size = (uint32_t)sizeof(*params);
+    params->sample_mode = (uint32_t)QWI_ROTATE_SAMPLE_BILINEAR;
+    params->angle_degrees = 0.0;
 }
 
-static uint32_t qwi_scale_sample(uint32_t destination, uint64_t numerator,
-                                 uint64_t denominator, uint32_t source_length)
+QwiStatus qwi_rotate_angle(QwiProject *project,
+                           const QwiRotateAngleParams *params)
 {
-    uint64_t source =
-        ((uint64_t)(2u * destination + 1u) * denominator) / (UINT64_C(2) * numerator);
+    QwiProjectObj *object;
+    QwImageEditRotateAngleOptions options;
+    QwImageEditSnapshot *snapshot = NULL;
+    QwImageEditCanvasInfo canvas;
+    QwStatus image_status;
+    QwiStatus status;
+    double normalized;
+    int64_t turns;
 
-    if (source >= (uint64_t)source_length) {
-        source = (uint64_t)source_length - 1u;
+    qwi__error_reset("qwi_rotate_angle");
+    object = (QwiProjectObj *)qwi__resolve_handle(project, QWI_HANDLE_PROJECT);
+    if (object == NULL) {
+        return qwi__last_status();
     }
-    return (uint32_t)source;
+    if (params == NULL) {
+        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT,
+                         "argument.null", "params is NULL");
+    }
+    if ((params->struct_size != 0u &&
+         params->struct_size != sizeof(*params)) ||
+        params->reserved[0] != 0u || params->reserved[1] != 0u) {
+        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT,
+                         "argument.invalid",
+                         "params struct_size/reserved fields are invalid");
+    }
+    if (params->sample_mode != 0u &&
+        params->sample_mode != (uint32_t)QWI_ROTATE_SAMPLE_NEAREST &&
+        params->sample_mode != (uint32_t)QWI_ROTATE_SAMPLE_BILINEAR &&
+        params->sample_mode != (uint32_t)QWI_ROTATE_SAMPLE_AREA) {
+        return qwi__fail(QWI_E_INVALID_ARGUMENT, QWI_ERROR_INVALID_ARGUMENT,
+                         "argument.enum",
+                         "unknown rotate sample mode value %u (supported: NEAREST, "
+                         "BILINEAR, AREA)",
+                         (unsigned)params->sample_mode);
+    }
+    if (!isfinite(params->angle_degrees)) {
+        return qwi__fail(QWI_E_OUT_OF_RANGE, QWI_ERROR_OUT_OF_RANGE,
+                         "rotate.angle",
+                         "angle_degrees must be finite (got non-finite value)");
+    }
+    normalized = fmod(params->angle_degrees, 360.0);
+    if (normalized < 0.0) {
+        normalized += 360.0;
+    }
+    turns = (int64_t)llround(normalized / 90.0);
+    if (fabs(normalized - (double)turns * 90.0) <= 1e-9) {
+        int quarter = (int)(turns % 4);
+        if (quarter != 0) {
+            uint32_t new_width;
+            uint32_t new_height;
+
+            status = qwi__snapshot_take(object, &snapshot);
+            if (status != QWI_OK) {
+                return status;
+            }
+            if (qwimage_edit_snapshot_info(snapshot, &canvas) != QW_STATUS_OK) {
+                qwimage_edit_snapshot_release(snapshot);
+                return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL,
+                                 "internal.state",
+                                 "snapshot canvas info is unavailable");
+            }
+            if (quarter == 2) {
+                new_width = canvas.width;
+                new_height = canvas.height;
+            } else {
+                new_width = canvas.height;
+                new_height = canvas.width;
+            }
+            qwimage_edit_snapshot_release(snapshot);
+            snapshot = NULL;
+            status = qwi__check_geometry(object->context, new_width, new_height);
+            if (status != QWI_OK) {
+                return status;
+            }
+        }
+    } else {
+        double radians = normalized * (3.14159265358979323846 / 180.0);
+        double cosine = fabs(cos(radians));
+        double sine = fabs(sin(radians));
+        double bounds_width;
+        double bounds_height;
+        uint64_t out_width;
+        uint64_t out_height;
+
+        status = qwi__snapshot_take(object, &snapshot);
+        if (status != QWI_OK) {
+            return status;
+        }
+        if (qwimage_edit_snapshot_info(snapshot, &canvas) != QW_STATUS_OK) {
+            qwimage_edit_snapshot_release(snapshot);
+            return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                             "snapshot canvas info is unavailable");
+        }
+        bounds_width = (double)canvas.width * cosine +
+                       (double)canvas.height * sine;
+        bounds_height = (double)canvas.width * sine +
+                        (double)canvas.height * cosine;
+        qwimage_edit_snapshot_release(snapshot);
+        snapshot = NULL;
+        out_width = (uint64_t)ceil(bounds_width);
+        out_height = (uint64_t)ceil(bounds_height);
+        if (out_width < (uint64_t)canvas.width) {
+            out_width = (uint64_t)canvas.width;
+        }
+        if (out_height < (uint64_t)canvas.height) {
+            out_height = (uint64_t)canvas.height;
+        }
+        if (out_width > (uint64_t)object->context->max_dimension ||
+            out_height > (uint64_t)object->context->max_dimension) {
+            return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "limit.dimension",
+                             "rotating the %ux%u canvas by %.17g degrees gives "
+                             "%llux%llu, above the configured max_dimension of %u",
+                             (unsigned)canvas.width, (unsigned)canvas.height,
+                             normalized, (unsigned long long)out_width,
+                             (unsigned long long)out_height,
+                             (unsigned)object->context->max_dimension);
+        }
+        if (out_width * out_height > object->context->max_pixels) {
+            return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "limit.pixels",
+                             "rotating the %ux%u canvas by %.17g degrees gives "
+                             "%llux%llu = %llu pixels, above the configured "
+                             "max_pixels of %llu",
+                             (unsigned)canvas.width, (unsigned)canvas.height,
+                             normalized, (unsigned long long)out_width,
+                             (unsigned long long)out_height,
+                             (unsigned long long)(out_width * out_height),
+                             (unsigned long long)object->context->max_pixels);
+        }
+    }
+    qwimage_edit_rotate_angle_options_init(&options);
+    switch (params->sample_mode) {
+    case (uint32_t)QWI_ROTATE_SAMPLE_NEAREST:
+        options.sampling = QWIMAGE_EDIT_ROTATE_NEAREST;
+        break;
+    case (uint32_t)QWI_ROTATE_SAMPLE_AREA:
+        options.sampling = QWIMAGE_EDIT_ROTATE_AREA;
+        break;
+    case 0u:
+    case (uint32_t)QWI_ROTATE_SAMPLE_BILINEAR:
+    default:
+        options.sampling = QWIMAGE_EDIT_ROTATE_BILINEAR;
+        break;
+    }
+    image_status =
+        qwimage_edit_rotate_angle(object->edit, params->angle_degrees, &options);
+    if (image_status == QW_STATUS_ERR_INVALID_ARGUMENT) {
+        return qwi__fail(QWI_E_OUT_OF_RANGE, QWI_ERROR_OUT_OF_RANGE,
+                         "rotate.angle",
+                         "angle_degrees or rotate parameters were rejected");
+    }
+    if (image_status != QW_STATUS_OK) {
+        return qwi__edit_failure(image_status, "rotating the project by angle");
+    }
+    return QWI_OK;
 }
 
 QwiStatus qwi_scale(QwiProject *project, uint32_t numerator, uint32_t denominator)
 {
     QwiProjectObj *object;
-    QwiState *current;
-    QwiState *next = NULL;
-    QwiResourceMapEntry *map = NULL;
-    uint32_t map_count = 0u;
-    const uint64_t num = (uint64_t)numerator;
-    const uint64_t den = (uint64_t)denominator;
+    QwImageEditSnapshot *snapshot = NULL;
+    QwImageEditCanvasInfo canvas;
     uint64_t new_width;
     uint64_t new_height;
-    uint32_t index;
     QwiStatus status;
+    QwStatus image_status;
 
     qwi__error_reset("qwi_scale");
     object = (QwiProjectObj *)qwi__resolve_handle(project, QWI_HANDLE_PROJECT);
@@ -1724,140 +1555,47 @@ QwiStatus qwi_scale(QwiProject *project, uint32_t numerator, uint32_t denominato
                          "%u/%u); zero is rejected",
                          (unsigned)numerator, (unsigned)denominator);
     }
-    current = object->current;
-    new_width = qwi_scale_dimension((uint64_t)current->width, num, den);
-    new_height = qwi_scale_dimension((uint64_t)current->height, num, den);
+    status = qwi__snapshot_take(object, &snapshot);
+    if (status != QWI_OK) {
+        return status;
+    }
+    if (qwimage_edit_snapshot_info(snapshot, &canvas) != QW_STATUS_OK) {
+        qwimage_edit_snapshot_release(snapshot);
+        return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                         "snapshot canvas info is unavailable");
+    }
+    new_width = qwi_scale_dimension_sdk((uint64_t)canvas.width, numerator, denominator);
+    new_height = qwi_scale_dimension_sdk((uint64_t)canvas.height, numerator, denominator);
     if (new_width > (uint64_t)object->context->max_dimension ||
         new_height > (uint64_t)object->context->max_dimension) {
+        qwimage_edit_snapshot_release(snapshot);
         return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "limit.dimension",
                          "scaling %ux%u by %u/%u gives %llux%llu, above the configured "
                          "max_dimension of %u",
-                         (unsigned)current->width, (unsigned)current->height,
+                         (unsigned)canvas.width, (unsigned)canvas.height,
                          (unsigned)numerator, (unsigned)denominator,
                          (unsigned long long)new_width, (unsigned long long)new_height,
                          (unsigned)object->context->max_dimension);
     }
     if (new_width * new_height > object->context->max_pixels) {
+        qwimage_edit_snapshot_release(snapshot);
         return qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "limit.pixels",
                          "scaling %ux%u by %u/%u gives %llux%llu = %llu pixels, above the "
                          "configured max_pixels of %llu",
-                         (unsigned)current->width, (unsigned)current->height,
+                         (unsigned)canvas.width, (unsigned)canvas.height,
                          (unsigned)numerator, (unsigned)denominator,
                          (unsigned long long)new_width, (unsigned long long)new_height,
                          (unsigned long long)(new_width * new_height),
                          (unsigned long long)object->context->max_pixels);
     }
-
-    next = qwi__state_new(current->canvas_id, (uint32_t)new_width, (uint32_t)new_height);
-    if (next == NULL) {
-        return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                         "out of memory allocating the scaled project state");
+    qwimage_edit_snapshot_release(snapshot);
+    image_status = qwimage_edit_scale(object->edit, numerator, denominator);
+    if (image_status == QW_STATUS_ERR_INVALID_ARGUMENT) {
+        return qwi__fail(QWI_E_OUT_OF_RANGE, QWI_ERROR_OUT_OF_RANGE, "scale.ratio",
+                         "scale numerator and denominator must both be positive");
     }
-    next->source = current->source;
-    if (current->placement_count > 0u) {
-        next->placements =
-            (QwiPlacement *)calloc((size_t)current->placement_count, sizeof(QwiPlacement));
-        map = (QwiResourceMapEntry *)calloc((size_t)current->placement_count,
-                                            sizeof(QwiResourceMapEntry));
-        if (next->placements == NULL || map == NULL) {
-            qwi_map_cleanup(next, map, 0u);
-            return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                             "out of memory allocating scaling records");
-        }
+    if (image_status != QW_STATUS_OK) {
+        return qwi__edit_failure(image_status, "scaling the project");
     }
-
-    for (index = 0u; index < current->placement_count; index++) {
-        const QwiPlacement *old = &current->placements[index];
-        const QwiResource *resource = old->resource;
-        QwiResource *scaled = NULL;
-        QwiPlacement *placed;
-        uint32_t search;
-        uint32_t w2;
-        uint32_t h2;
-        uint64_t nx;
-        uint64_t ny;
-
-        for (search = 0u; search < map_count; search++) {
-            if (map[search].source == resource) {
-                scaled = map[search].created;
-                break;
-            }
-        }
-        if (scaled == NULL) {
-            uint32_t *xs;
-            uint32_t *ys;
-            uint8_t *pixels;
-            uint32_t dy;
-            uint32_t dx;
-
-            w2 = (uint32_t)qwi_scale_dimension((uint64_t)resource->width, num, den);
-            h2 = (uint32_t)qwi_scale_dimension((uint64_t)resource->height, num, den);
-            if (w2 == 0u || h2 == 0u || (uint64_t)w2 > new_width ||
-                (uint64_t)h2 > new_height) {
-                qwi_map_cleanup(next, map, map_count);
-                return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.invariant",
-                                 "scaled resource size %ux%u does not fit the scaled canvas",
-                                 (unsigned)w2, (unsigned)h2);
-            }
-            xs = (uint32_t *)malloc((size_t)w2 * sizeof(uint32_t));
-            ys = (uint32_t *)malloc((size_t)h2 * sizeof(uint32_t));
-            pixels = (uint8_t *)malloc((size_t)w2 * (size_t)h2 * 4u);
-            if (xs == NULL || ys == NULL || pixels == NULL) {
-                free(xs);
-                free(ys);
-                free(pixels);
-                qwi_map_cleanup(next, map, map_count);
-                return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                                 "out of memory allocating a %ux%u scaled resource",
-                                 (unsigned)w2, (unsigned)h2);
-            }
-            for (dx = 0u; dx < w2; dx++) {
-                xs[dx] = qwi_scale_sample(dx, num, den, resource->width);
-            }
-            for (dy = 0u; dy < h2; dy++) {
-                ys[dy] = qwi_scale_sample(dy, num, den, resource->height);
-            }
-            for (dy = 0u; dy < h2; dy++) {
-                for (dx = 0u; dx < w2; dx++) {
-                    const size_t source_offset =
-                        ((size_t)ys[dy] * (size_t)resource->width + (size_t)xs[dx]) * 4u;
-                    memcpy(pixels + ((size_t)dy * (size_t)w2 + (size_t)dx) * 4u,
-                           resource->rgba + source_offset, 4u);
-                }
-            }
-            free(xs);
-            free(ys);
-            scaled = qwi__resource_new(resource->id, w2, h2, pixels);
-            if (scaled == NULL) {
-                free(pixels);
-                qwi_map_cleanup(next, map, map_count);
-                return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                                 "out of memory allocating the scaled resource record");
-            }
-            map[map_count].source = resource;
-            map[map_count].created = scaled;
-            map_count++;
-        }
-        qwi__resource_ref(scaled);
-        placed = &next->placements[next->placement_count++];
-        memset(placed, 0, sizeof(*placed));
-        qwi__copy_cstr(placed->id, sizeof(placed->id), old->id);
-        placed->order = old->order;
-        placed->resource = scaled;
-
-        nx = ((uint64_t)old->x * num + den / 2u) / den;
-        ny = ((uint64_t)old->y * num + den / 2u) / den;
-        if (nx + (uint64_t)scaled->width > new_width) {
-            nx = new_width - (uint64_t)scaled->width;
-        }
-        if (ny + (uint64_t)scaled->height > new_height) {
-            ny = new_height - (uint64_t)scaled->height;
-        }
-        placed->x = (int64_t)nx;
-        placed->y = (int64_t)ny;
-    }
-
-    status = qwi_commit_edit(object, next);
-    qwi_map_cleanup(NULL, map, map_count);
-    return status;
+    return QWI_OK;
 }

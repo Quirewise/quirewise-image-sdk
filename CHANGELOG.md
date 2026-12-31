@@ -4,6 +4,105 @@ All notable changes to the Quirewise Image SDK product repository are
 recorded here. The native ABI major and the Dart package version are versioned
 separately from the Quirewise IR and Image libraries.
 
+## 0.5.0 (ABI major 1)
+
+Version 0.5.0 keeps ABI major 1, the 116 exported symbols and 52 capability
+IDs. Existing 0.4.0 call sequences remain compatible; new APIs require the
+matching 0.5.0 native library and Dart binding. See the
+[upgrade guide](docs/UPGRADE-0.5.0.md).
+
+### Owned raster delivery (additive ABI 1 symbols)
+
+Adds qwi_job_result_owned / qwi_raster_data / qwi_raster_release plus
+the opaque QwiOwnedRaster (3 exported symbols, 116 total including the two
+pre-existing rotate_angle exports now listed in .def/.map; capability table
+unchanged at 52; QWI_ABI_VERSION still 1).  The owned path transfers the
+job's existing result pixels to a caller-owned raster (no native second copy,
+no Dart-heap pixel copy); qwi_job_result returns QWI_E_STATE
+job.result_taken after it is taken, and a legacy copy delivered first makes
+qwi_job_result_owned return the same STATE (legacy qwi_job_result stays
+repeatable).  Export lists gain the two pre-existing `qwi_rotate_angle*`
+symbols so Linux .so and Windows DLL both expose the required set (116).
+Dart adds OwnedImageViewResult
+(zero-copy view + idempotent dispose + Finalizer fallback; `rgba` throws
+StateError after dispose) and BrowseView.submitOwned / BrowseOwnedJob;
+session.close() fails pending owned jobs as cancelled, and older native
+libraries without the symbols report ImageFailure.unsupported on submitOwned.
+examples/dart/bin/qwi_browse_workload.dart now consumes owned results and
+records owned_delivered/owned_released (legacy dart_copy_* counters and fields
+stay).  Tests: tests/native/qwi_owned_test.c (pixels/metadata, stale and
+result_taken, output accounting, discard, release after context close),
+bindings/dart/test/owned_view_test.dart (pixels/copy counters, dispose/stale/
+close/Finalizer) and owned_legacy_library_test.dart (QWI_LEGACY_LIBRARY).
+See docs/OWNED_RASTER.md.
+
+Test/doc fix (same ABI 1 surface, capability ids unchanged): the official
+Dart suite's capability-id token regex in abi_test.dart now accepts `_` as a
+separator (`^[a-z0-9]+([._][a-z0-9]+)*$`), matching the published M7 id
+`loss.decode_report`; docs/CAPABILITIES.md and docs/DART_CAPABILITIES.md state
+the id syntax.
+
+### 16-bit precision, metadata/colour and APNG write (additive, ABI 1)
+
+`qwi_precision.h` adds 20 exported symbols and 7 capability ids:
+native 16-bit raster decode/encode (`qwi_pixels16_probe/decode/encode/release`),
+a lossless 16-bit rotate/crop edit session with undo and retained original PNG
+(`qwi_pixels16_edit_*`), an explicit down-conversion report for the legacy
+8-bit decode (`qwi_decode_loss`), PNG metadata/colour read, authorized removal
+and chunk-preserving embed (`qwi_metadata_*`), and APNG write for 8-bit and
+16-bit animations (`qwi_apng_encode`).  The 8-bit editing/browse/encode surface
+and ABI version are unchanged; `QwiBufferFormat` gains `QWI_BUFFER_ICC = 6`.
+No colour transform is applied; 16-bit edit operations are lossless
+permutations/crops only.  See `docs/PRECISION.md`.
+
+### Image-owned project/edit state
+
+Project/edit state now lives in `Quirewise::Image` (`quirewise/image/edit.h`):
+SDK project handles hold an Image edit handle and snapshot handles hold an
+Image immutable snapshot.  `qwi_project.c`, render/encode/diagnostics
+(`qwi_output.c`), IR save/load (`qwi_ir.c`) and the old private state helpers
+were switched to Image ownership; duplicate, grayscale, crop, quarter-turn
+rotation, rational scale, undo, snapshots, shared resources and atomic commit
+are delegated to Image while preserving the existing `qwi_*` contracts, ids,
+error codes and diagnostics.  IR loading builds its initial state through
+`qwimage_edit_create_parts`; IR saving reads snapshot instances/rasters.
+No public header, signature or ABI version change.
+
+### Added
+
+- `qwi_rotate_angle(project, params)` (and `qwi_rotate_angle_params_init`): the
+  explicit arbitrary-angle rotation API alongside the unchanged 1/2/3-only
+  `qwi_rotate`.  Exact 90-degree multiples route to the lossless quarter-turn
+  path, 0 mod 360 is a documented no-op, and other angles resample through
+  Image→ImgProc with NEAREST/BILINEAR/AREA, the symmetric bounding box,
+  transparent corners, rotated placement centres and one undoable revision.
+  Non-finite angles report `QWI_E_OUT_OF_RANGE`/`rotate.angle`; failures leave
+  the project, history and snapshots unchanged.
+- Dart binding: `ImageProject.rotateAngle(angleDegrees:, sampleMode:)` with
+  `qwiRotateSampleNearest`/`Bilinear`/`Area`; the loader resolves
+  `qwi_rotate_angle_params_init` and `qwi_rotate_angle` eagerly.  The full
+  Dart test suite (148 tests) passes, including exact 90-degree, 45-degree
+  geometry/transparent corner and non-finite angle coverage.
+
+### Capability gating
+
+`qwi_format_capabilities()` now consults the loaded Image build
+(`qwimage_build_format_enabled`) and returns `QWI_E_NOT_FOUND` for a format
+record whose Image adapter is not compiled in. Full builds retain every
+previously advertised browse record; subset Image builds no longer claim
+disabled PNG/APNG/JPEG/GIF/WebP/TIFF support. No public structure, signature
+or ABI version changes.
+
+### Cache-key and Adam7 streaming follow-up
+
+- View cache keys normalize equivalent scale ratios (for example 3/25 and
+  1080/9000) so fit-to-zoom and block requests hit the same entry; no API/ABI
+  change, verified by synchronous and asynchronous cache probes.
+- Static Adam7 interlaced PNG now streams natively through the installed Image
+  and PNG libraries (native sequential plan, no whole-frame raster); the
+  existing view fallback test and API/CAPABILITIES documentation are updated.
+  Animated PNG remains a fallback. No public structure or ABI version changes.
+
 ## 0.4.0 (ABI major 1)
 
 Streaming browsing builds on 0.3.0: 91 exports (+6), 45 capability ids (+5); native

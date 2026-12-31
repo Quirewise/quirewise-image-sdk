@@ -282,7 +282,7 @@ typedef struct QwiBuffer QwiBuffer;
 #define QWI_VERSION_MAJOR 0
 #define QWI_VERSION_MINOR 4
 #define QWI_VERSION_PATCH 0
-#define QWI_VERSION_STRING "0.4.0"
+#define QWI_VERSION_STRING "0.5.0"
 
 /* Stable identity of this native library (not a path, not a package name). */
 #define QWI_LIBRARY_ID "quirewise_image_sdk"
@@ -358,7 +358,7 @@ QWI_API unsigned int qwi_abi_version(void);
  * library.  Never NULL, never freed. */
 QWI_API const char *qwi_abi_library_id(void);
 
-/* Release version of the linked library ("0.4.0"), never NULL, never freed. */
+/* Release version of the linked library ("0.5.0"), never NULL, never freed. */
 QWI_API const char *qwi_version_string(void);
 
 /* Size and alignment of every public value structure that crosses the ABI.
@@ -817,6 +817,56 @@ QWI_API QwiStatus qwi_crop(QwiProject *project, int64_t x, int64_t y, uint32_t w
  */
 QWI_API QwiStatus qwi_rotate(QwiProject *project, uint32_t quarter_turns);
 
+/* Sampling modes for qwi_rotate_angle.  The numeric values are stable. */
+typedef enum QwiRotateSampleMode {
+    QWI_ROTATE_SAMPLE_NEAREST = 1,
+    QWI_ROTATE_SAMPLE_BILINEAR = 2,
+    QWI_ROTATE_SAMPLE_AREA = 3
+} QwiRotateSampleMode;
+
+typedef struct QwiRotateAngleParams {
+    uint32_t struct_size;    /* 0 or sizeof(QwiRotateAngleParams) */
+    uint32_t sample_mode;    /* 0 = BILINEAR; else QwiRotateSampleMode */
+    double angle_degrees;    /* finite; positive clockwise in stored top-down pixels */
+    uint32_t reserved[2];    /* must be 0 */
+} QwiRotateAngleParams;
+
+/* Initializes params to BILINEAR, angle 0, reserved 0 and struct_size set. */
+QWI_API void qwi_rotate_angle_params_init(QwiRotateAngleParams *params);
+
+/*
+ * Rotate the whole project clockwise by an arbitrary finite angle.  The old
+ * qwi_rotate() contract (exactly 1/2/3 quarter turns) is unchanged; this entry
+ * accepts any angle and normalizes it modulo 360 (negative values normalize
+ * upward).  Exact multiples of 90 degrees (within 1e-9) route to the lossless
+ * quarter-turn path: 90/180/270 are byte-exact with the same canvas/resource/
+ * placement rules as qwi_rotate(1/2/3); 0, 360, -360, ... are a documented
+ * no-op returning QWI_OK without adding an undo revision.
+ *
+ * Other angles resample through Image -> ImgProc (RGBA8 straight alpha,
+ * transparent corners).  The canvas is expanded to the symmetric bounding box
+ *   outW = max(W, ceil(W*|cos|+H*|sin|)),
+ *   outH = max(H, ceil(H*|sin|+W*|cos|)),
+ * every distinct resource is rotated once to its own symmetric bound and
+ * placements sharing it stay shared with the same resource id.  Placement
+ * centres rotate about the canvas centre, and the new top-left is
+ * llround(new_centre - new_size/2).  sample_mode 0/2 = BILINEAR, 1 = NEAREST,
+ * 3 = AREA (rotated-matrix coverage subsampling).  One undoable revision is
+ * created on success.  For exact 90-degree/0 routes the sample_mode is
+ * validated but not used for resampling (the quarter-turn path is lossless);
+ * sample_mode applies only to non-multiple angles.
+ *
+ * Failures: null project/params or bad struct_size/reserved ->
+ * QWI_E_INVALID_ARGUMENT (argument.null / argument.invalid); non-finite or
+ * invalid angle -> QWI_E_OUT_OF_RANGE (rotate.angle); bad sample_mode ->
+ * QWI_E_INVALID_ARGUMENT (argument.enum); resulting dimension/pixel limits ->
+ * QWI_E_LIMIT (limit.dimension / limit.pixels); allocation -> QWI_E_NOMEM;
+ * released project -> QWI_E_CLOSED.  Failure leaves the project, history and
+ * snapshots unchanged.
+ */
+QWI_API QwiStatus qwi_rotate_angle(QwiProject *project,
+                                   const QwiRotateAngleParams *params);
+
 /*
  * Scale the whole canvas and every resource by the exact rational factor
  * numerator / denominator (positive 32-bit integers; the fraction need not
@@ -868,7 +918,8 @@ typedef enum QwiBufferFormat {
     QWI_BUFFER_PNG = 2,      /* qwi_encode: static 8-bit RGBA PNG */
     QWI_BUFFER_IR_TEXT = 3,  /* qwi_save_ir(QWI_IR_TEXT): UTF-8 QWIR text */
     QWI_BUFFER_IR_BINARY = 4, /* qwi_save_ir(QWI_IR_BINARY): QWB bytes */
-    QWI_BUFFER_JPEG = 5      /* qwi_encode(QWI_OUTPUT_JPEG): lossy JPEG bytes */
+    QWI_BUFFER_JPEG = 5,     /* qwi_encode(QWI_OUTPUT_JPEG): lossy JPEG bytes */
+    QWI_BUFFER_ICC = 6       /* qwi_metadata_icc_profile: inflated ICC profile bytes */
 } QwiBufferFormat;
 
 /* Filled by qwi_buffer_info().  The caller allocates it; the library writes

@@ -37,6 +37,8 @@ EXPORTS
     qwi_render_region
     qwi_render
     qwi_rotate
+    qwi_rotate_angle
+    qwi_rotate_angle_params_init
     qwi_save_ir
     qwi_scale
     qwi_snapshot
@@ -91,3 +93,26 @@ EXPORTS
     qwi_source_open_path
     qwi_source_open_file
     qwi_source_reader_stats
+    qwi_apng_encode
+    qwi_decode_loss
+    qwi_metadata_embed
+    qwi_metadata_icc_profile
+    qwi_metadata_info
+    qwi_metadata_open
+    qwi_metadata_release
+    qwi_metadata_remove
+    qwi_pixels16_decode
+    qwi_pixels16_edit_create
+    qwi_pixels16_edit_crop
+    qwi_pixels16_edit_encode
+    qwi_pixels16_edit_info
+    qwi_pixels16_edit_original_png
+    qwi_pixels16_edit_release
+    qwi_pixels16_edit_rotate
+    qwi_pixels16_edit_undo
+    qwi_pixels16_encode
+    qwi_pixels16_probe
+    qwi_pixels16_release
+    qwi_job_result_owned
+    qwi_raster_data
+    qwi_raster_release

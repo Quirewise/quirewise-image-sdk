@@ -1069,6 +1069,34 @@ static size_t memory_read_at(void *user, uint64_t offset, uint8_t *dst, size_t s
     return available;
 }
 
+/* M7 §4 colour/precision limitation: 16-bit gray PNG is reported truthfully
+ * with BIT_DEPTH_REDUCED when the browse path normalises it to RGBA8. */
+static void test_bit_depth_reduced_limitation(void)
+{
+    QwiContext *context = new_context();
+    size_t size = 0u;
+    uint8_t *bytes = load_corpus("png/gray16-9x5.png", &size);
+    QwiSourceInfo info = source_info_init();
+    QwiSource *source = NULL;
+
+    CHECK(bytes != NULL && size != 0u);
+    CHECK_OK(qwi_probe_bytes(bytes, size, &info));
+    CHECK(info.detect == (uint32_t)QWI_DETECT_SUPPORTED);
+    CHECK(strcmp(info.format, "png") == 0);
+    CHECK(info.bit_depth == 16u);
+    CHECK((info.limitations & (uint32_t)QWI_LIMIT_BIT_DEPTH_REDUCED) != 0u);
+    CHECK_OK(qwi_source_open_bytes(context, bytes, size, NULL, &source));
+    if (source != NULL) {
+        QwiSourceInfo again = source_info_init();
+        CHECK_OK(qwi_source_info(source, &again));
+        CHECK(again.bit_depth == 16u);
+        CHECK((again.limitations & (uint32_t)QWI_LIMIT_BIT_DEPTH_REDUCED) != 0u);
+        qwi_source_release(source);
+    }
+    free(bytes);
+    qwi_context_release(context);
+}
+
 static void test_readat(void)
 {
     QwiContext *context = new_context();
@@ -1403,6 +1431,7 @@ int main(void)
     test_orientation();
     test_thumbnail_geometry();
     test_thumbnail_limitations();
+    test_bit_depth_reduced_limitation();
     test_readat();
     test_share_and_ownership();
     test_limits_and_arguments();

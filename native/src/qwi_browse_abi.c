@@ -1,6 +1,9 @@
-/* M6 browse ABI gate and static per-format capability records.  No Image
- * call is made here: this file only describes the public structures. */
+/* M6 browse ABI gate and per-format capability records.  M8-A2: a record is
+ * only advertised when the loaded Image build actually compiles that format;
+ * disabled formats return the same NOT_FOUND as an unknown format. */
 #include "qwi_internal.h"
+
+#include "quirewise/image/build.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -163,6 +166,9 @@ QwiStatus qwi_format_capabilities(const char *format, QwiFormatCaps *out_caps)
             found = &qwi_browse_formats[index];
             break;
         }
+    }
+    if (found != NULL && !qwimage_build_format_enabled(found->format)) {
+        found = NULL;
     }
     {
         uint32_t size = out_caps->struct_size;

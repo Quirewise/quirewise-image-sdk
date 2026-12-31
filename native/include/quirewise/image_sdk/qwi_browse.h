@@ -1493,4 +1493,6 @@ QWI_API QwiStatus qwi_timeline_seek_index(const QwiTimeline *timeline, uint32_t 
 }
 #endif
 
+#include "qwi_owned.h"
+
 #endif /* QUIREWISE_IMAGE_SDK_QWI_BROWSE_H */

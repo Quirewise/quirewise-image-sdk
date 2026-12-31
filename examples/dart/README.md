@@ -3,8 +3,8 @@
 A small pure-Dart package (`examples/dart`) that uses the `quirewise_image`
 FFI package to edit image projects from the command line and to teach the SDK
 through six runnable lessons. No Flutter, no plugins, no code generation.
-It targets native SDK 0.4.0 / ABI 1 (M7 streaming: editor plus M6 browse/view/
-async-cache/timeline examples).
+It targets native SDK 0.5.0 / ABI 1, including the editor and browse/view,
+async-cache and timeline examples.
 
 ```
 examples/dart/
@@ -296,7 +296,7 @@ dart run bin/qwi_editor.dart --lib "$QWI_LIBRARY" \
 `edited.qwir`, `edited.qwb`, `flat-2x1.png` and `undone-2x1.png`, and prints
 `PASS` lines for sharing, selective rebinding, both IR encodings, PNG
 flattening, undo/old-snapshot immutability, ending with
-`demo: OK (ABI 1, 0.4.0)`.
+`demo: OK (ABI 1, 0.5.0)`.
 
 ## Lessons
 
@@ -330,7 +330,7 @@ skipped with a printed note. Every lesson prints `PASS ...` lines and ends with
   on such input duplicates that single instance to the right, doubling the canvas
   width. IR input keeps its instances, sharing and ids; `--gray` names an
   existing instance.
-* The ABI 1 / 0.4.0 feature set is exposed: straight RGBA8, static 8-bit PNG,
+* The ABI 1 / 0.5.0 feature set is exposed: straight RGBA8, static 8-bit PNG,
   JPEG import, opaque-only deterministic lossy JPEG export, QWIR/QWB projects,
   immutable snapshots, duplicate, grayscale, undo, whole-canvas crop/rotate/
   scale, render, lossless PNG encode. Not available in this editor API: JPEG

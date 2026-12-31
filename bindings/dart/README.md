@@ -1,11 +1,10 @@
 # `quirewise_image` — Dart FFI binding for the Quirewise Image SDK
 
 Dart 3 package (`ffi ^2.1.0`) exposing the native **Quirewise Image SDK ABI 1**
-as a small value API. Version **0.4.0** is the M7 streaming package on native
-ABI major 1: it includes the M3 slice (JPEG import/export with the
-opaque-only rule, crop/rotate/scale transforms, and provenance/loss/
-metadata/orientation/opacity diagnostics) plus the M6 browse, view,
-async/cache and animation-timeline surfaces.
+as a small value API. Version **0.5.0** keeps native ABI major 1 and adds
+owned raster delivery, 16-bit precision and edit APIs, PNG metadata and APNG
+write, arbitrary-angle rotation and Image-owned project state to the existing
+editing, browse, view, async/cache and animation-timeline surfaces.
 There is no Flutter dependency and no code generation. Tested with Dart 3.11.5
 against the shared library on Windows and Linux x86_64.
 
@@ -369,7 +368,7 @@ for the Dart region and frame selection APIs.
 first eleven names/order match; `invalidArgument`, `memory`, `state`,
 `notFound` cover native C statuses the proposal did not name.
 
-## Scope and limitations (ABI 1, package 0.4.0 / M7 streaming)
+## Scope and limitations (ABI 1, package 0.5.0)
 
 * Straight RGBA8 in memory; flat top-down tightly packed rows; alpha preserved
   verbatim; later placements overwrite earlier pixels byte-for-byte (no blend).

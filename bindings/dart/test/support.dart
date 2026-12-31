@@ -96,6 +96,13 @@ const List<String> expectedCapabilities = <String>[
   'accounting',
   'context.shutdown',
   'timeline',
+  'png16.decode',
+  'png16.encode',
+  'png16.edit',
+  'loss.decode_report',
+  'metadata.read',
+  'metadata.edit',
+  'apng.write',
 ];
 
 /// Loads a fresh runtime from the explicit [QWI_LIBRARY] path.

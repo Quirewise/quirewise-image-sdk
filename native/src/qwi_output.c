@@ -15,17 +15,27 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Render a validated state into a newly allocated tight RGBA8 buffer. */
-static QwiStatus qwi_state_render(const QwiState *state, uint32_t x, uint32_t y,
+/* Render a validated Image-owned snapshot into a newly allocated tight RGBA8
+ * buffer, visiting placements in ascending paint order. */
+static QwiStatus qwi_state_render(const QwImageEditSnapshot *snapshot,
+                                  uint32_t x, uint32_t y,
                                   uint32_t width, uint32_t height, uint64_t *copied,
                                   uint8_t **out_rgba)
 {
     size_t total = (size_t)width * height * 4u;
     uint64_t bytes = 0;
+    QwImageEditCanvasInfo info;
     uint8_t *rgba;
     uint32_t index;
+    uint32_t count = 0u;
 
     *out_rgba = NULL;
+    if (qwimage_edit_snapshot_info(snapshot, &info) != QW_STATUS_OK ||
+        qwimage_edit_snapshot_instance_count(snapshot, &count) !=
+            QW_STATUS_OK) {
+        return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                         "snapshot metadata is unavailable while rendering");
+    }
     rgba = (uint8_t *)calloc(1u, total);
     if (rgba == NULL) {
         return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
@@ -34,31 +44,42 @@ static QwiStatus qwi_state_render(const QwiState *state, uint32_t x, uint32_t y,
                          (unsigned)width, (unsigned)height,
                          (unsigned long long)total);
     }
-    for (index = 0u; index < state->placement_count; index++) {
-        const QwiPlacement *placement = &state->placements[index];
-        const QwiResource *resource = placement->resource;
+    for (index = 0u; index < count; index++) {
+        QwImageEditInstanceInfo placement;
+        QwImagePixels resource;
         uint32_t row;
 
+        if (qwimage_edit_snapshot_instance(snapshot, index, &placement) !=
+                QW_STATUS_OK ||
+            qwimage_edit_snapshot_instance_raster(snapshot, index,
+                                                  &resource) !=
+                QW_STATUS_OK ||
+            resource.pixels == NULL) {
+            free(rgba);
+            return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                             "snapshot instance data is unavailable while rendering");
+        }
         /* Defensive invariant check: states are validated when built, but a
          * bug here must never write outside the canvas. */
-        if (resource == NULL || placement->x < 0 || placement->y < 0 ||
-            (uint64_t)placement->x + (uint64_t)resource->width > (uint64_t)state->width ||
-            (uint64_t)placement->y + (uint64_t)resource->height > (uint64_t)state->height) {
+        if (placement.x < 0 || placement.y < 0 ||
+            (uint64_t)placement.x + (uint64_t)resource.width > (uint64_t)info.width ||
+            (uint64_t)placement.y + (uint64_t)resource.height > (uint64_t)info.height) {
             free(rgba);
             return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.invariant",
                              "instance \"%.64s\" lies outside the canvas while rendering",
-                             placement->id);
+                             placement.id);
         }
-        uint32_t px = (uint32_t)placement->x, py = (uint32_t)placement->y;
+        uint32_t px = (uint32_t)placement.x, py = (uint32_t)placement.y;
         uint32_t left = px > x ? px : x, top = py > y ? py : y;
-        uint32_t right = px + resource->width, bottom = py + resource->height;
+        uint32_t right = px + resource.width, bottom = py + resource.height;
         if (right > x + width) right = x + width;
         if (bottom > y + height) bottom = y + height;
         if (right <= left || bottom <= top) continue;
         size_t span = (size_t)(right - left) * 4u;
         for (row = top; row < bottom; row++) {
             memcpy(rgba + ((size_t)(row - y) * width + (left - x)) * 4u,
-                   resource->rgba + ((size_t)(row - py) * resource->width + (left - px)) * 4u,
+                   resource.pixels +
+                       ((size_t)(row - py) * resource.width + (left - px)) * 4u,
                    span);
         }
         bytes += (uint64_t)span * (bottom - top);
@@ -75,7 +96,7 @@ static QwiStatus render_rect(const QwiSnapshot *snapshot, uint32_t x, uint32_t y
     uint64_t bytes = 0;
     if (copied) *copied = 0;
     QwiSnapshotObj *object;
-    QwiState *state;
+    QwImageEditCanvasInfo info;
     uint8_t *rgba = NULL;
     QwiBuffer *buffer;
     QwiStatus status;
@@ -90,16 +111,20 @@ static QwiStatus render_rect(const QwiSnapshot *snapshot, uint32_t x, uint32_t y
     if (object == NULL) {
         return qwi__last_status();
     }
-    state = object->state;
-    if (full) {
-        width = state->width;
-        height = state->height;
+    if (qwimage_edit_snapshot_info(object->snapshot, &info) !=
+        QW_STATUS_OK) {
+        return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                         "snapshot metadata is unavailable while rendering");
     }
-    if (!width || !height || width > state->width || height > state->height ||
-        x > state->width - width || y > state->height - height)
+    if (full) {
+        width = info.width;
+        height = info.height;
+    }
+    if (!width || !height || width > info.width || height > info.height ||
+        x > info.width - width || y > info.height - height)
         return qwi__fail(QWI_E_OUT_OF_RANGE, QWI_ERROR_OUT_OF_RANGE, "render.region",
                          "rectangle outside snapshot");
-    status = qwi_state_render(state, x, y, width, height, &bytes, &rgba);
+    status = qwi_state_render(object->snapshot, x, y, width, height, &bytes, &rgba);
     if (status != QWI_OK) {
         return status;
     }
@@ -147,10 +172,11 @@ static int qwi_rgba_all_opaque(const uint8_t *rgba, size_t pixel_count, size_t *
  * RGB24 goes to Image's public pixels encoder; the result is lossy at the
  * codec's built-in quality and carries no EXIF/ICC/XMP/COM metadata.
  */
-static QwiStatus qwi_encode_jpeg(QwiSnapshotObj *object, const QwiState *state, uint8_t *rgba,
+static QwiStatus qwi_encode_jpeg(QwiSnapshotObj *object, uint32_t width,
+                                 uint32_t height, uint8_t *rgba,
                                  QwiBuffer **out_buffer)
 {
-    const size_t pixel_count = (size_t)state->width * (size_t)state->height;
+    const size_t pixel_count = (size_t)width * (size_t)height;
     size_t bad_index = 0u;
     size_t rgb_size;
     uint8_t *rgb;
@@ -163,8 +189,8 @@ static QwiStatus qwi_encode_jpeg(QwiSnapshotObj *object, const QwiState *state, 
     QwiBuffer *buffer;
 
     if (!qwi_rgba_all_opaque(rgba, pixel_count, &bad_index)) {
-        const uint32_t bad_x = (uint32_t)(bad_index % (size_t)state->width);
-        const uint32_t bad_y = (uint32_t)(bad_index / (size_t)state->width);
+        const uint32_t bad_x = (uint32_t)(bad_index % (size_t)width);
+        const uint32_t bad_y = (uint32_t)(bad_index / (size_t)width);
         const uint8_t bad_alpha = rgba[bad_index * 4u + 3u];
 
         free(rgba);
@@ -192,10 +218,10 @@ static QwiStatus qwi_encode_jpeg(QwiSnapshotObj *object, const QwiState *state, 
 
     memset(&pixels, 0, sizeof(pixels));
     pixels.pixels = rgb;
-    pixels.stride = (size_t)state->width * 3u;
-    pixels.size = pixels.stride * (size_t)state->height;
-    pixels.width = state->width;
-    pixels.height = state->height;
+    pixels.stride = (size_t)width * 3u;
+    pixels.size = pixels.stride * (size_t)height;
+    pixels.width = width;
+    pixels.height = height;
     pixels.format = QWIMAGE_PIXEL_RGB24;
 
     qwimage_pixels_encode_options_init(&options);
@@ -236,7 +262,7 @@ static QwiStatus qwi_encode_jpeg(QwiSnapshotObj *object, const QwiState *state, 
                          (unsigned long long)object->context->max_encoded_bytes);
     }
     buffer = qwi__buffer_new(object->context, jpeg, jpeg_size, (uint32_t)QWI_BUFFER_JPEG,
-                             state->width, state->height, qwimage_pixels_buffer_release,
+                             width, height, qwimage_pixels_buffer_release,
                              jpeg);
     if (buffer == NULL) {
         return qwi__last_status();
@@ -249,7 +275,7 @@ QwiStatus qwi_encode(const QwiSnapshot *snapshot, QwiOutputFormat target,
                      QwiBuffer **out_buffer)
 {
     QwiSnapshotObj *object;
-    QwiState *state;
+    QwImageEditCanvasInfo info;
     uint8_t *rgba = NULL;
     QwImagePixels pixels;
     QwImagePixelsEncodeOptions options;
@@ -274,21 +300,25 @@ QwiStatus qwi_encode(const QwiSnapshot *snapshot, QwiOutputFormat target,
     if (object == NULL) {
         return qwi__last_status();
     }
-    state = object->state;
-    status = qwi_state_render(state, 0, 0, state->width, state->height, NULL, &rgba);
+    if (qwimage_edit_snapshot_info(object->snapshot, &info) !=
+        QW_STATUS_OK) {
+        return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                         "snapshot metadata is unavailable while encoding");
+    }
+    status = qwi_state_render(object->snapshot, 0, 0, info.width, info.height, NULL, &rgba);
     if (status != QWI_OK) {
         return status;
     }
     if (target == QWI_OUTPUT_JPEG) {
-        return qwi_encode_jpeg(object, state, rgba, out_buffer);
+        return qwi_encode_jpeg(object, info.width, info.height, rgba, out_buffer);
     }
 
     memset(&pixels, 0, sizeof(pixels));
     pixels.pixels = rgba;
-    pixels.stride = (size_t)state->width * 4u;
-    pixels.size = pixels.stride * (size_t)state->height;
-    pixels.width = state->width;
-    pixels.height = state->height;
+    pixels.stride = (size_t)info.width * 4u;
+    pixels.size = pixels.stride * (size_t)info.height;
+    pixels.width = info.width;
+    pixels.height = info.height;
     pixels.format = QWIMAGE_PIXEL_RGBA32;
 
     qwimage_pixels_encode_options_init(&options);
@@ -329,7 +359,7 @@ QwiStatus qwi_encode(const QwiSnapshot *snapshot, QwiOutputFormat target,
                          (unsigned long long)object->context->max_encoded_bytes);
     }
     buffer = qwi__buffer_new(object->context, png, png_size, (uint32_t)QWI_BUFFER_PNG,
-                             state->width, state->height, qwimage_pixels_buffer_release, png);
+                             info.width, info.height, qwimage_pixels_buffer_release, png);
     if (buffer == NULL) {
         return qwi__last_status();
     }
@@ -395,45 +425,69 @@ void qwi_buffer_release(QwiBuffer *buffer)
  * one-byte-per-pixel alpha coverage buffer: uncovered pixels stay 0 and are
  * therefore not opaque.  Returns 0 only when the temporary buffer cannot be
  * allocated. */
-static int qwi_state_all_opaque(const QwiState *state, int *out_opaque)
+static int qwi_state_all_opaque(const QwImageEditSnapshot *snapshot,
+                                int *out_opaque)
 {
-    const size_t pixel_count = (size_t)state->width * (size_t)state->height;
-    uint8_t *alpha = (uint8_t *)calloc(1u, pixel_count);
+    QwImageEditCanvasInfo info;
+    uint32_t count = 0u;
+    uint8_t *alpha = NULL;
     uint32_t index;
     size_t position;
 
     *out_opaque = 0;
+    if (qwimage_edit_snapshot_info(snapshot, &info) != QW_STATUS_OK ||
+        qwimage_edit_snapshot_instance_count(snapshot, &count) !=
+            QW_STATUS_OK) {
+        return 0;
+    }
+    {
+        const size_t pixel_count =
+            (size_t)info.width * (size_t)info.height;
+        alpha = (uint8_t *)calloc(1u, pixel_count);
+    }
     if (alpha == NULL) {
         return 0;
     }
-    for (index = 0u; index < state->placement_count; index++) {
-        const QwiPlacement *placement = &state->placements[index];
-        const QwiResource *resource = placement->resource;
+    for (index = 0u; index < count; index++) {
+        QwImageEditInstanceInfo placement;
+        QwImagePixels resource;
         uint32_t row;
         uint32_t column;
 
-        if (resource == NULL || placement->x < 0 || placement->y < 0 ||
-            (uint64_t)placement->x + (uint64_t)resource->width > (uint64_t)state->width ||
-            (uint64_t)placement->y + (uint64_t)resource->height > (uint64_t)state->height) {
+        if (qwimage_edit_snapshot_instance(snapshot, index, &placement) !=
+                QW_STATUS_OK ||
+            qwimage_edit_snapshot_instance_raster(snapshot, index,
+                                                  &resource) !=
+                QW_STATUS_OK) {
+            free(alpha);
+            return 0;
+        }
+        if (resource.pixels == NULL || placement.x < 0 || placement.y < 0 ||
+            (uint64_t)placement.x + (uint64_t)resource.width > (uint64_t)info.width ||
+            (uint64_t)placement.y + (uint64_t)resource.height > (uint64_t)info.height) {
             continue; /* defensive: validated states never reach this */
         }
-        for (row = 0u; row < resource->height; row++) {
+        for (row = 0u; row < resource.height; row++) {
             const uint8_t *source =
-                resource->rgba + (size_t)row * (size_t)resource->width * 4u + 3u;
+                resource.pixels + (size_t)row * (size_t)resource.width * 4u + 3u;
             uint8_t *target =
-                alpha + (size_t)(placement->y + (int64_t)row) * (size_t)state->width +
-                (size_t)placement->x;
-            for (column = 0u; column < resource->width; column++) {
+                alpha + (size_t)(placement.y + (int64_t)row) * (size_t)info.width +
+                (size_t)placement.x;
+            for (column = 0u; column < resource.width; column++) {
                 target[column] = source[(size_t)column * 4u];
             }
         }
     }
     *out_opaque = 1;
+    {
+        const size_t pixel_count =
+            (size_t)info.width * (size_t)info.height;
     for (position = 0u; position < pixel_count; position++) {
         if (alpha[position] != 255u) {
             *out_opaque = 0;
             break;
         }
+    }
     }
     free(alpha);
     return 1;
@@ -443,7 +497,7 @@ QwiStatus qwi_snapshot_diagnostics(const QwiSnapshot *snapshot,
                                    QwiSnapshotDiagnostics *out_info)
 {
     QwiSnapshotObj *object;
-    const QwiState *state;
+    QwImageEditCanvasInfo info;
     int opaque = 0;
     uint32_t flags = 0u;
 
@@ -457,20 +511,24 @@ QwiStatus qwi_snapshot_diagnostics(const QwiSnapshot *snapshot,
     if (object == NULL) {
         return qwi__last_status();
     }
-    state = object->state;
-    if (!qwi_state_all_opaque(state, &opaque)) {
+    if (qwimage_edit_snapshot_info(object->snapshot, &info) !=
+        QW_STATUS_OK) {
+        return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                         "snapshot metadata is unavailable for diagnostics");
+    }
+    if (!qwi_state_all_opaque(object->snapshot, &opaque)) {
         return qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
                          "out of memory allocating the opacity check buffer for %ux%u "
                          "diagnostics",
-                         (unsigned)state->width, (unsigned)state->height);
+                         (unsigned)info.width, (unsigned)info.height);
     }
-    if (state->source.format == (uint32_t)QWI_SOURCE_JPEG) {
+    if (info.source_format == (uint32_t)QWI_SOURCE_JPEG) {
         flags |= QWI_SNAPSHOT_INFO_LOSSY_SOURCE;
     }
-    if (state->source.exif_orientation >= 2u && state->source.exif_orientation <= 8u) {
+    if (info.exif_orientation >= 2u && info.exif_orientation <= 8u) {
         flags |= QWI_SNAPSHOT_INFO_EXIF_ORIENTATION;
     }
-    if (state->source.metadata_discarded != 0u) {
+    if (info.metadata_discarded != 0u) {
         flags |= QWI_SNAPSHOT_INFO_METADATA_DISCARDED;
     }
     if (opaque) {
@@ -478,8 +536,8 @@ QwiStatus qwi_snapshot_diagnostics(const QwiSnapshot *snapshot,
     }
     out_info->struct_size = (uint32_t)sizeof(*out_info);
     out_info->flags = flags;
-    out_info->source_format = state->source.format;
-    out_info->exif_orientation = state->source.exif_orientation;
+    out_info->source_format = info.source_format;
+    out_info->exif_orientation = info.exif_orientation;
     return QWI_OK;
 }
 

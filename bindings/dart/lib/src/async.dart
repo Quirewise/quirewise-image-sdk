@@ -22,6 +22,7 @@ import 'browse.dart';
 import 'constants.dart';
 import 'errors.dart';
 import 'jobs.dart';
+import 'owned.dart';
 import 'runtime.dart';
 import 'view.dart';
 
@@ -348,12 +349,29 @@ final class QuirewiseBrowseSession {
   void _onJobMessage(Map<Object?, Object?> message) {
     final int id = message['id'] as int;
     final _MainJob? record = _jobs.remove(id);
-    if (record == null || record.completer.isCompleted) {
+    if (record == null) {
+      _releaseOwnedPayload(message['resultOwned']);
+      return;
+    }
+    final bool alreadyDone = record.owned
+        ? (record.ownedCompleter?.isCompleted ?? true)
+        : record.completer.isCompleted;
+    if (alreadyDone) {
+      _releaseOwnedPayload(message['resultOwned']);
       return;
     }
     record.terminalState = _jobStateFromName(message['state'] as String?);
+    void fail(Object error) {
+      _releaseOwnedPayload(message['resultOwned']);
+      if (record.owned) {
+        record.ownedCompleter!.completeError(error);
+      } else {
+        record.completer.completeError(error);
+      }
+    }
+
     if (_closing || _closed) {
-      record.completer.completeError(_cancelledByCloseError());
+      fail(_cancelledByCloseError());
       return;
     }
     if (message['ok'] == true) {
@@ -362,18 +380,39 @@ final class QuirewiseBrowseSession {
           ? rec.view._latestCurrentSeq != rec.currentSeqAtSubmit
           : rec.seq != rec.view._latestCurrentSeq;
       if (superseded) {
-        record.completer.completeError(_staleError());
+        fail(_staleError());
         return;
       }
       try {
-        final Map<Object?, Object?> value =
-            message['result'] as Map<Object?, Object?>;
-        final ImageViewResult result = _decodeViewResult(value);
-        _dartCopyCount += 1;
-        _dartCopyBytes += result.rgba.length;
-        record.completer.complete(result);
+        if (record.owned) {
+          final Map<Object?, Object?> raw =
+              message['resultOwned'] as Map<Object?, Object?>;
+          final OwnedImageViewResult result = OwnedImageViewResult(
+            rasterAddress: raw['raster'] as int,
+            dataAddress: raw['data'] as int,
+            size: raw['size'] as int,
+            width: raw['width'] as int,
+            height: raw['height'] as int,
+            frame: raw['frame'] as int,
+            flags: raw['flags'] as int,
+            generation: raw['generation'] as int,
+            decodedBytes: raw['decodedBytes'] as int,
+            workingBytes: raw['workingBytes'] as int,
+            outputBytes: raw['outputBytes'] as int,
+            cacheBytes: raw['cacheBytes'] as int,
+            release: OwnedRasterReleaser.of(libraryPath).releaseAddress,
+          );
+          record.ownedCompleter!.complete(result);
+        } else {
+          final Map<Object?, Object?> value =
+              message['result'] as Map<Object?, Object?>;
+          final ImageViewResult result = _decodeViewResult(value);
+          _dartCopyCount += 1;
+          _dartCopyBytes += result.rgba.length;
+          record.completer.complete(result);
+        }
       } catch (e) {
-        record.completer.completeError(
+        fail(
           ImageSdkError(
             code: ImageFailure.internal,
             operation: 'job.result',
@@ -385,7 +424,17 @@ final class QuirewiseBrowseSession {
         );
       }
     } else {
-      record.completer.completeError(_errorFromMap(message['error'] as Map));
+      fail(_errorFromMap(message['error'] as Map));
+    }
+  }
+
+  void _releaseOwnedPayload(Object? payload) {
+    if (payload is! Map<Object?, Object?>) {
+      return;
+    }
+    final Object? raster = payload['raster'];
+    if (raster is int && raster != 0) {
+      OwnedRasterReleaser.of(libraryPath).releaseAddress(raster);
     }
   }
 
@@ -404,10 +453,21 @@ final class QuirewiseBrowseSession {
     }
     _pending.clear();
     for (final _MainJob j in _jobs.values) {
-      if (!j.completer.isCompleted) j.completer.completeError(failure);
+      _failMainJob(j, failure);
     }
     _jobs.clear();
     _closed = true;
+  }
+
+  /// Fails the result future of [j], whichever (legacy copy or owned) mode
+  /// the job was submitted in.
+  void _failMainJob(_MainJob j, Object error) {
+    if (j.owned) {
+      final Completer<OwnedImageViewResult>? owned = j.ownedCompleter;
+      if (owned != null && !owned.isCompleted) owned.completeError(error);
+      return;
+    }
+    if (!j.completer.isCompleted) j.completer.completeError(error);
   }
 
   void _onWorkerGone() {
@@ -426,7 +486,7 @@ final class QuirewiseBrowseSession {
       }
       _pending.clear();
       for (final _MainJob j in _jobs.values) {
-        if (!j.completer.isCompleted) j.completer.completeError(failure);
+        _failMainJob(j, failure);
       }
       _jobs.clear();
       _closed = true;
@@ -713,7 +773,7 @@ final class QuirewiseBrowseSession {
     // arrive; late messages are ignored because the records are gone.
     final ImageSdkError cancelled = _cancelledByCloseError();
     for (final _MainJob j in _jobs.values) {
-      if (!j.completer.isCompleted) j.completer.completeError(cancelled);
+      _failMainJob(j, cancelled);
     }
     _jobs.clear();
     for (final Completer<Object?> c in _pending.values) {
@@ -1016,6 +1076,7 @@ final class BrowseView {
         'view': _id,
         'request': _encodeRequest(request),
         'prefetch': prefetch,
+        'owned': false,
       }, id: jobId);
     } on ImageSdkException {
       _session._jobs.remove(jobId);
@@ -1029,6 +1090,50 @@ final class BrowseView {
   Future<ImageViewResult> render(ImageViewRequest request) async {
     final BrowseJob job = await submit(request);
     return job.result;
+  }
+
+  /// Like [submit], but the rendered tile is delivered as an
+  /// [OwnedImageViewResult] whose RGBA8 pixels stay in native memory (no
+  /// Dart-heap pixel copy).  Dispose the result after use.  Requires a native
+  /// library exporting the owned-raster symbols.
+  Future<BrowseOwnedJob> submitOwned(
+    ImageViewRequest request, {
+    bool prefetch = false,
+  }) async {
+    _session._ensureOpen('view.submitOwned');
+    if (isClosed) throw ImageSdkError.closed('view.submitOwned', 'the browse view');
+    checkImageViewRequest(request, 'view.submitOwned');
+    final int jobId = _session._nextJobId++;
+    final int seq;
+    if (prefetch) {
+      seq = _seq;
+    } else {
+      _seq += 1;
+      _latestCurrentSeq = _seq;
+      seq = _seq;
+    }
+    final _MainJob record = _MainJob(
+      view: this,
+      seq: seq,
+      prefetch: prefetch,
+      currentSeqAtSubmit: _latestCurrentSeq,
+      completer: Completer<ImageViewResult>(),
+      owned: true,
+      ownedCompleter: Completer<OwnedImageViewResult>(),
+    );
+    _session._jobs[jobId] = record;
+    try {
+      await _session._request('viewSubmit', <String, Object?>{
+        'view': _id,
+        'request': _encodeRequest(request),
+        'prefetch': prefetch,
+        'owned': true,
+      }, id: jobId);
+    } on ImageSdkException {
+      _session._jobs.remove(jobId);
+      rethrow;
+    }
+    return BrowseOwnedJob._(this, jobId, prefetch, seq, record);
   }
 
   /// Closes the view handle in the worker.  Jobs already submitted keep
@@ -1106,6 +1211,43 @@ final class BrowseJob {
   QuirewiseBrowseSession get _session => view._session;
 }
 
+/// Handle of one owned-result job submitted with [BrowseView.submitOwned].
+final class BrowseOwnedJob {
+  BrowseOwnedJob._(this.view, this.id, this.prefetch, this.seq, this._record);
+
+  final BrowseView view;
+  final int id;
+  final bool prefetch;
+  final int seq;
+  final _MainJob _record;
+
+  /// Completes with the zero-copy [OwnedImageViewResult] when this job is the
+  /// newest current request of its view and succeeded, or with
+  /// [ImageSdkException] (stale / cancelled / native failure).  Dispose the
+  /// result after use.
+  Future<OwnedImageViewResult> get result => _record.ownedCompleter!.future;
+
+  ImageJobState? get terminalState => _record.terminalState;
+
+  void cancel() {
+    if (_record.ownedCompleter!.isCompleted) {
+      return;
+    }
+    view._session._sendOneWay('jobCancel', <String, Object?>{'job': id});
+  }
+
+  Future<ImageJobState> poll() async {
+    final ImageJobState? terminal = _record.terminalState;
+    if (terminal != null) {
+      return terminal;
+    }
+    final Object? value = await view._session._request('jobPoll', <String, Object?>{
+      'job': id,
+    });
+    return _jobStateFromName(value as String);
+  }
+}
+
 class _MainJob {
   _MainJob({
     required this.view,
@@ -1113,6 +1255,8 @@ class _MainJob {
     required this.prefetch,
     required this.currentSeqAtSubmit,
     required this.completer,
+    this.owned = false,
+    this.ownedCompleter,
   });
 
   final BrowseView view;
@@ -1120,6 +1264,8 @@ class _MainJob {
   final bool prefetch;
   final int currentSeqAtSubmit;
   final Completer<ImageViewResult> completer;
+  final bool owned;
+  final Completer<OwnedImageViewResult>? ownedCompleter;
   ImageJobState? terminalState;
 }
 
@@ -1610,9 +1756,10 @@ Map<String, Object?> _encodeReaderStats(ImageReaderStats s) => <String, Object?>
 // ---------------------------------------------------------------------------
 
 class _WorkerJob {
-  _WorkerJob(this.id, this.job);
+  _WorkerJob(this.id, this.job, this.owned);
   final int id;
   final ImageJob job;
+  final bool owned;
 }
 
 class _WorkerState {
@@ -1678,14 +1825,51 @@ class _WorkerState {
       done.add(rec);
       finishedStates[rec.id] = state.name;
       try {
-        final ImageViewResult r = rec.job.result();
-        send(<String, Object?>{
-          'type': 'job',
-          'id': rec.id,
-          'ok': true,
-          'state': state.name,
-          'result': _encodeViewResult(r),
-        });
+        if (rec.owned) {
+          final ({
+            int rasterAddress,
+            int dataAddress,
+            int size,
+            int width,
+            int height,
+            int frame,
+            int flags,
+            int generation,
+            int decodedBytes,
+            int workingBytes,
+            int outputBytes,
+            int cacheBytes,
+          }) r = rec.job.resultOwnedAddress();
+          send(<String, Object?>{
+            'type': 'job',
+            'id': rec.id,
+            'ok': true,
+            'state': state.name,
+            'resultOwned': <String, Object?>{
+              'raster': r.rasterAddress,
+              'data': r.dataAddress,
+              'size': r.size,
+              'width': r.width,
+              'height': r.height,
+              'frame': r.frame,
+              'flags': r.flags,
+              'generation': r.generation,
+              'decodedBytes': r.decodedBytes,
+              'workingBytes': r.workingBytes,
+              'outputBytes': r.outputBytes,
+              'cacheBytes': r.cacheBytes,
+            },
+          });
+        } else {
+          final ImageViewResult r = rec.job.result();
+          send(<String, Object?>{
+            'type': 'job',
+            'id': rec.id,
+            'ok': true,
+            'state': state.name,
+            'result': _encodeViewResult(r),
+          });
+        }
       } on ImageSdkException catch (e) {
         send(<String, Object?>{
           'type': 'job',
@@ -1904,7 +2088,7 @@ Future<void> _handleCommand(_WorkerState st, Map<Object?, Object?> m) async {
           request,
           prefetch: m['prefetch'] as bool,
         );
-        st.jobs[id] = _WorkerJob(id, job);
+        st.jobs[id] = _WorkerJob(id, job, m['owned'] == true);
         st.replyOk(id, true);
       case 'jobPoll':
         final _WorkerJob? rec = st.jobs[m['job'] as int];

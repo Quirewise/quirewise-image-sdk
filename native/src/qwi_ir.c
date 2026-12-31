@@ -29,6 +29,56 @@
 #define QWI_IR_MODULE "image"
 #define QWI_IR_NO_INDEX UINT32_MAX
 
+/* IR-local resource/placement records used while parsing.  The built project
+ * state itself is owned by Quirewise::Image (qwi_ir_resource_* only live in
+ * this parser and are released before returning). */
+typedef struct QwiIrResource {
+    uint32_t refcount;
+    char id[QWI_ID_MAX];
+    uint32_t width;
+    uint32_t height;
+    size_t size;
+    uint8_t *rgba;
+} QwiIrResource;
+
+typedef struct QwiIrPlacement {
+    char id[QWI_ID_MAX];
+    QwiIrResource *resource;
+    int64_t x;
+    int64_t y;
+    int64_t order;
+} QwiIrPlacement;
+
+static QwiIrResource *qwi_ir_resource_new(const char *id, uint32_t width,
+                                          uint32_t height, uint8_t *rgba_taken)
+{
+    QwiIrResource *resource = (QwiIrResource *)malloc(sizeof(*resource));
+    if (resource == NULL) {
+        return NULL;
+    }
+    resource->refcount = 1u;
+    qwi__copy_cstr(resource->id, sizeof(resource->id), id);
+    resource->width = width;
+    resource->height = height;
+    resource->size = (size_t)width * (size_t)height * 4u;
+    resource->rgba = rgba_taken;
+    return resource;
+}
+
+static void qwi_ir_resource_unref(QwiIrResource *resource)
+{
+    if (resource == NULL) {
+        return;
+    }
+    if (resource->refcount > 1u) {
+        resource->refcount--;
+        return;
+    }
+    free(resource->rgba);
+    resource->rgba = NULL;
+    free(resource);
+}
+
 /* ------------------------------------------------------------------------- */
 /* IR status mapping                                                         */
 /* ------------------------------------------------------------------------- */
@@ -61,22 +111,25 @@ static QwiStatus qwi_ir_save_error(QwirContext *irctx, QwirStatus status)
 /* ------------------------------------------------------------------------- */
 
 typedef struct QwiSavedResource {
-    const QwiResource *resource;
+    const uint8_t *pixels; /* resource identity token (borrowed raster pointer) */
     QwirObjectId object;
 } QwiSavedResource;
 
-static QwiStatus qwi_save_ir_impl(QwiContext *context, const QwiState *state,
+static QwiStatus qwi_save_ir_impl(QwiContext *context,
+                                  const QwImageEditSnapshot *snapshot,
                                   QwiIrEncoding encoding, QwiBuffer **out_buffer)
 {
     QwirContext *irctx = NULL;
     QwirSnapshot *root = NULL;
-    QwirSnapshot *snapshot = NULL;
+    QwirSnapshot *irsnap = NULL;
     QwirTransaction *txn = NULL;
     QwirImageDialectIds ids = QWIR_IMAGE_DIALECT_IDS_INIT;
     QwirStatus ir_status;
     QwirObjectId canvas_object = QWIR_OBJECT_ID_NONE;
     QwiSavedResource *saved = NULL;
     size_t saved_count = 0u;
+    QwImageEditCanvasInfo canvas;
+    uint32_t placement_count = 0u;
     uint32_t index;
     uint8_t *encoded = NULL;
     size_t encoded_size = 0u;
@@ -85,6 +138,12 @@ static QwiStatus qwi_save_ir_impl(QwiContext *context, const QwiState *state,
     QwiBuffer *buffer;
 
     *out_buffer = NULL;
+    if (qwimage_edit_snapshot_info(snapshot, &canvas) != QW_STATUS_OK ||
+        qwimage_edit_snapshot_instance_count(snapshot, &placement_count) !=
+            QW_STATUS_OK) {
+        return qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                         "snapshot metadata is unavailable while saving IR");
+    }
     ir_status = qwir_context_create(NULL, &irctx);
     if (ir_status != QWIR_OK) {
         return qwi_ir_save_error(NULL, ir_status);
@@ -106,14 +165,14 @@ static QwiStatus qwi_save_ir_impl(QwiContext *context, const QwiState *state,
     }
 
     /* Canvas object. */
-    ir_status = qwir_txn_add_object(txn, ids.canvas, QWI_IR_MODULE, state->canvas_id,
+    ir_status = qwir_txn_add_object(txn, ids.canvas, QWI_IR_MODULE, canvas.canvas_id,
                                     &canvas_object);
     if (ir_status == QWIR_OK) {
-        QwirValue value = qwir_value_pixels((double)state->width);
+        QwirValue value = qwir_value_pixels((double)canvas.width);
         ir_status = qwir_txn_set_property(txn, canvas_object, "width", &value);
     }
     if (ir_status == QWIR_OK) {
-        QwirValue value = qwir_value_pixels((double)state->height);
+        QwirValue value = qwir_value_pixels((double)canvas.height);
         ir_status = qwir_txn_set_property(txn, canvas_object, "height", &value);
     }
     if (ir_status != QWIR_OK) {
@@ -121,8 +180,8 @@ static QwiStatus qwi_save_ir_impl(QwiContext *context, const QwiState *state,
         goto cleanup;
     }
 
-    if (state->placement_count > 0u) {
-        saved = (QwiSavedResource *)calloc((size_t)state->placement_count, sizeof(*saved));
+    if (placement_count > 0u) {
+        saved = (QwiSavedResource *)calloc((size_t)placement_count, sizeof(*saved));
         if (saved == NULL) {
             status = qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
                                "out of memory recording resources for IR saving");
@@ -131,15 +190,23 @@ static QwiStatus qwi_save_ir_impl(QwiContext *context, const QwiState *state,
     }
 
     /* One Rgba8Image object (and one payload block) per distinct resource
-     * object, in order of first use by a placement. */
-    for (index = 0u; index < state->placement_count; index++) {
-        const QwiPlacement *placement = &state->placements[index];
-        const QwiResource *resource = placement->resource;
+     * object, in order of first use by a placement.  Identity is the borrowed
+     * raster pointer, not the resource id string. */
+    for (index = 0u; index < placement_count; index++) {
+        QwImageEditInstanceInfo placement;
+        QwImagePixels raster;
         size_t search;
         int known = 0;
 
+        if (qwimage_edit_snapshot_instance(snapshot, index, &placement) != QW_STATUS_OK ||
+            qwimage_edit_snapshot_instance_raster(snapshot, index, &raster) != QW_STATUS_OK) {
+            status = qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                               "snapshot instance %u is unavailable while saving IR",
+                               (unsigned)index);
+            goto cleanup;
+        }
         for (search = 0u; search < saved_count; search++) {
-            if (saved[search].resource == resource) {
+            if (saved[search].pixels == raster.pixels) {
                 known = 1;
                 break;
             }
@@ -152,31 +219,31 @@ static QwiStatus qwi_save_ir_impl(QwiContext *context, const QwiState *state,
             QwirBlockId block = QWIR_BLOCK_ID_NONE;
             QwirValue value;
 
-            ir_status = qwir_txn_add_object(txn, ids.image, QWI_IR_MODULE, resource->id,
+            ir_status = qwir_txn_add_object(txn, ids.image, QWI_IR_MODULE, placement.resource,
                                             &resource_object);
             if (ir_status == QWIR_OK) {
-                value = qwir_value_pixels((double)resource->width);
+                value = qwir_value_pixels((double)raster.width);
                 ir_status = qwir_txn_set_property(txn, resource_object, "width", &value);
             }
             if (ir_status == QWIR_OK) {
-                value = qwir_value_pixels((double)resource->height);
+                value = qwir_value_pixels((double)raster.height);
                 ir_status = qwir_txn_set_property(txn, resource_object, "height", &value);
             }
             if (ir_status == QWIR_OK) {
                 ir_status = qwir_txn_block_create(txn, QWIR_TYPE_BYTES, &block);
             }
             if (ir_status == QWIR_OK) {
-                ir_status = qwir_txn_block_append(txn, block, resource->rgba, resource->size);
+                ir_status = qwir_txn_block_append(txn, block, raster.pixels, raster.size);
             }
             if (ir_status == QWIR_OK) {
-                value = qwir_value_block_ref(QWIR_TYPE_BYTES, block, 0, resource->size);
+                value = qwir_value_block_ref(QWIR_TYPE_BYTES, block, 0, raster.size);
                 ir_status = qwir_txn_set_property(txn, resource_object, "rgba", &value);
             }
             if (ir_status != QWIR_OK) {
                 status = qwi_ir_save_error(irctx, ir_status);
                 goto cleanup;
             }
-            saved[saved_count].resource = resource;
+            saved[saved_count].pixels = raster.pixels;
             saved[saved_count].object = resource_object;
             saved_count++;
         }
@@ -184,15 +251,23 @@ static QwiStatus qwi_save_ir_impl(QwiContext *context, const QwiState *state,
 
     /* Placement objects in ascending order, each referencing its resource
      * object (so shared resources are shared references in the document). */
-    for (index = 0u; index < state->placement_count; index++) {
-        const QwiPlacement *placement = &state->placements[index];
+    for (index = 0u; index < placement_count; index++) {
+        QwImageEditInstanceInfo placement;
+        QwImagePixels raster;
         QwirObjectId placement_object = QWIR_OBJECT_ID_NONE;
         QwirObjectId resource_object = QWIR_OBJECT_ID_NONE;
         QwirValue value;
         size_t search;
 
+        if (qwimage_edit_snapshot_instance(snapshot, index, &placement) != QW_STATUS_OK ||
+            qwimage_edit_snapshot_instance_raster(snapshot, index, &raster) != QW_STATUS_OK) {
+            status = qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.state",
+                               "snapshot instance %u is unavailable while saving IR",
+                               (unsigned)index);
+            goto cleanup;
+        }
         for (search = 0u; search < saved_count; search++) {
-            if (saved[search].resource == placement->resource) {
+            if (saved[search].pixels == raster.pixels) {
                 resource_object = saved[search].object;
                 break;
             }
@@ -200,10 +275,10 @@ static QwiStatus qwi_save_ir_impl(QwiContext *context, const QwiState *state,
         if (resource_object == QWIR_OBJECT_ID_NONE) {
             status = qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL, "internal.invariant",
                                "resource for instance \"%.64s\" was not registered for saving",
-                               placement->id);
+                               placement.id);
             goto cleanup;
         }
-        ir_status = qwir_txn_add_object(txn, ids.placement, QWI_IR_MODULE, placement->id,
+        ir_status = qwir_txn_add_object(txn, ids.placement, QWI_IR_MODULE, placement.id,
                                         &placement_object);
         if (ir_status == QWIR_OK) {
             value = qwir_value_object_ref(ids.canvas, canvas_object);
@@ -214,15 +289,15 @@ static QwiStatus qwi_save_ir_impl(QwiContext *context, const QwiState *state,
             ir_status = qwir_txn_set_property(txn, placement_object, "image", &value);
         }
         if (ir_status == QWIR_OK) {
-            value = qwir_value_pixels((double)placement->x);
+            value = qwir_value_pixels((double)placement.x);
             ir_status = qwir_txn_set_property(txn, placement_object, "x", &value);
         }
         if (ir_status == QWIR_OK) {
-            value = qwir_value_pixels((double)placement->y);
+            value = qwir_value_pixels((double)placement.y);
             ir_status = qwir_txn_set_property(txn, placement_object, "y", &value);
         }
         if (ir_status == QWIR_OK) {
-            value = qwir_value_int(placement->order);
+            value = qwir_value_int(placement.order);
             ir_status = qwir_txn_set_property(txn, placement_object, "order", &value);
         }
         if (ir_status != QWIR_OK) {
@@ -232,13 +307,13 @@ static QwiStatus qwi_save_ir_impl(QwiContext *context, const QwiState *state,
     }
 
     /* commit consumes txn on every path; clear the pointer first. */
-    ir_status = qwir_txn_commit(txn, &snapshot);
+    ir_status = qwir_txn_commit(txn, &irsnap);
     txn = NULL;
     if (ir_status != QWIR_OK) {
         status = qwi_ir_save_error(irctx, ir_status);
         goto cleanup;
     }
-    ir_status = qwir_validate(irctx, snapshot);
+    ir_status = qwir_validate(irctx, irsnap);
     if (ir_status != QWIR_OK) {
         status = qwi_ir_save_error(irctx, ir_status);
         goto cleanup;
@@ -248,7 +323,7 @@ static QwiStatus qwi_save_ir_impl(QwiContext *context, const QwiState *state,
         char *text = NULL;
         size_t text_size = 0u;
 
-        ir_status = qwir_text_encode(irctx, snapshot, &text, &text_size);
+        ir_status = qwir_text_encode(irctx, irsnap, &text, &text_size);
         if (ir_status != QWIR_OK) {
             status = qwi_ir_save_error(irctx, ir_status);
             goto cleanup;
@@ -277,7 +352,7 @@ static QwiStatus qwi_save_ir_impl(QwiContext *context, const QwiState *state,
         uint8_t *binary = NULL;
         size_t binary_size = 0u;
 
-        ir_status = qwir_binary_encode(irctx, snapshot, &binary, &binary_size);
+        ir_status = qwir_binary_encode(irctx, irsnap, &binary, &binary_size);
         if (ir_status != QWIR_OK) {
             status = qwi_ir_save_error(irctx, ir_status);
             goto cleanup;
@@ -308,7 +383,7 @@ static QwiStatus qwi_save_ir_impl(QwiContext *context, const QwiState *state,
     buffer = qwi__buffer_new(context, encoded, encoded_size,
                              encoding == QWI_IR_TEXT ? (uint32_t)QWI_BUFFER_IR_TEXT
                                                      : (uint32_t)QWI_BUFFER_IR_BINARY,
-                             state->width, state->height, free, encoded);
+                             canvas.width, canvas.height, free, encoded);
     if (buffer == NULL) {
         /* qwi__buffer_new released `encoded`; do not free it here. */
         encoded = NULL;
@@ -323,8 +398,8 @@ cleanup:
     if (txn != NULL) {
         qwir_txn_release(txn);
     }
-    if (snapshot != NULL) {
-        qwir_snapshot_release(snapshot);
+    if (irsnap != NULL) {
+        qwir_snapshot_release(irsnap);
     }
     if (root != NULL) {
         qwir_snapshot_release(root);
@@ -335,9 +410,6 @@ cleanup:
     if (saved != NULL) {
         free(saved);
     }
-    /* `encoded` is only non-NULL here when creation of the buffer failed
-     * before taking ownership (handled above), or when an error occurred
-     * after the encode step; free it exactly once. */
     if (encoded != NULL) {
         free(encoded);
     }
@@ -365,7 +437,7 @@ QwiStatus qwi_save_ir(const QwiSnapshot *snapshot, QwiIrEncoding encoding,
     if (object == NULL) {
         return qwi__last_status();
     }
-    return qwi_save_ir_impl(object->context, object->state, encoding, out_buffer);
+    return qwi_save_ir_impl(object->context, object->snapshot, encoding, out_buffer);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -383,10 +455,10 @@ typedef struct QwiParsedProject {
     uint32_t canvas_width;
     uint32_t canvas_height;
     uint32_t canvas_index;
-    QwiResource **resources;
+    QwiIrResource **resources;
     uint32_t resource_count;
     uint32_t *object_resource; /* per object index: resource index or QWI_IR_NO_INDEX */
-    QwiPlacement *placements;
+    QwiIrPlacement *placements;
     uint32_t placement_count;
 } QwiParsedProject;
 
@@ -465,8 +537,8 @@ static uint32_t qwi_find_object_index(const QwirObjectInfo *objects, uint32_t co
 
 static int qwi_placement_order_compare(const void *left, const void *right)
 {
-    const QwiPlacement *a = (const QwiPlacement *)left;
-    const QwiPlacement *b = (const QwiPlacement *)right;
+    const QwiIrPlacement *a = (const QwiIrPlacement *)left;
+    const QwiIrPlacement *b = (const QwiIrPlacement *)right;
 
     if (a->order < b->order) {
         return -1;
@@ -593,10 +665,9 @@ QwiStatus qwi_open_ir(QwiContext *context, const uint8_t *data, size_t size,
     uint32_t resource_count = 0u;
     uint32_t placement_count = 0u;
     QwiUsedIds used;
-    QwiResource **resources = NULL;
+    QwiIrResource **resources = NULL;
     uint32_t *object_resource = NULL;
-    QwiPlacement *placements = NULL;
-    QwiState *state = NULL;
+    QwiIrPlacement *placements = NULL;
     QwiProjectObj *project = NULL;
     QwiHandle *handle;
     char canvas_id[QWI_ID_MAX];
@@ -820,9 +891,9 @@ QwiStatus qwi_open_ir(QwiContext *context, const uint8_t *data, size_t size,
         goto cleanup;
     }
 
-    resources = (QwiResource **)calloc(resource_count > 0u ? (size_t)resource_count : 1u,
+    resources = (QwiIrResource **)calloc(resource_count > 0u ? (size_t)resource_count : 1u,
                                        sizeof(*resources));
-    placements = (QwiPlacement *)calloc(placement_count > 0u ? (size_t)placement_count : 1u,
+    placements = (QwiIrPlacement *)calloc(placement_count > 0u ? (size_t)placement_count : 1u,
                                         sizeof(*placements));
     if (resources == NULL || placements == NULL) {
         status = qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
@@ -898,7 +969,7 @@ QwiStatus qwi_open_ir(QwiContext *context, const uint8_t *data, size_t size,
             size_t payload_size = 0u;
             uint64_t expected;
             uint8_t *copy;
-            QwiResource *resource;
+            QwiIrResource *resource;
             char id[QWI_ID_MAX];
 
             if (info->type != ids.image) {
@@ -983,7 +1054,7 @@ QwiStatus qwi_open_ir(QwiContext *context, const uint8_t *data, size_t size,
                 goto cleanup;
             }
             memcpy(copy, payload, payload_size);
-            resource = qwi__resource_new(id, width, height, copy);
+            resource = qwi_ir_resource_new(id, width, height, copy);
             if (resource == NULL) {
                 free(copy);
                 status = qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
@@ -1004,7 +1075,7 @@ QwiStatus qwi_open_ir(QwiContext *context, const uint8_t *data, size_t size,
         for (index = 0u; index < object_count; index++) {
             const QwirObjectInfo *info = &objects[index];
             QwirValue value;
-            QwiPlacement *placement;
+            QwiIrPlacement *placement;
             char id[QWI_ID_MAX];
             uint32_t x = 0u;
             uint32_t y = 0u;
@@ -1153,58 +1224,129 @@ QwiStatus qwi_open_ir(QwiContext *context, const uint8_t *data, size_t size,
             }
         }
 
-        /* ---- Build the immutable project state --------------------------- */
-        state = qwi__state_new(canvas_id, canvas_width, canvas_height);
-        if (state == NULL) {
-            status = qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                               "out of memory allocating the project state");
-            goto cleanup;
-        }
-        qwi__state_set_source(state,
-                              encoding == QWI_IR_TEXT ? (uint32_t)QWI_SOURCE_IR_TEXT
-                                                       : (uint32_t)QWI_SOURCE_IR_BINARY,
-                              0u, 0u);
-        if (placement_count > 0u) {
-            state->placements = (QwiPlacement *)calloc((size_t)placement_count,
-                                                       sizeof(QwiPlacement));
-            if (state->placements == NULL) {
-                status = qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                                   "out of memory allocating %u placements",
-                                   (unsigned)placement_count);
+        /* ---- Build the immutable project state through Image parts ---- */
+        {
+            QwImageEditOptions options;
+            QwImageEditResourcePart *rparts = NULL;
+            QwImageEditPlacementPart *pparts = NULL;
+            QwImageEditParts parts;
+            QwImageEdit *edit = NULL;
+            QwStatus edit_status;
+            uint32_t ri;
+
+            memset(&parts, 0, sizeof(parts));
+            if (resource_count > 0u) {
+                rparts = (QwImageEditResourcePart *)calloc(
+                    (size_t)resource_count, sizeof(*rparts));
+                if (rparts == NULL) {
+                    status = qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                                       "out of memory preparing %u IR resources",
+                                       (unsigned)resource_count);
+                    goto cleanup;
+                }
+                for (ri = 0u; ri < resource_count; ri++) {
+                    rparts[ri].id = resources[ri]->id;
+                    rparts[ri].rgba = resources[ri]->rgba;
+                    rparts[ri].width = resources[ri]->width;
+                    rparts[ri].height = resources[ri]->height;
+                }
+            }
+            if (placement_count > 0u) {
+                pparts = (QwImageEditPlacementPart *)calloc(
+                    (size_t)placement_count, sizeof(*pparts));
+                if (pparts == NULL) {
+                    free(rparts);
+                    status = qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                                       "out of memory preparing %u IR placements",
+                                       (unsigned)placement_count);
+                    goto cleanup;
+                }
+                for (ri = 0u; ri < placement_count; ri++) {
+                    uint32_t resource_index = QWI_IR_NO_INDEX;
+                    uint32_t k;
+                    for (k = 0u; k < resource_count; k++) {
+                        if (resources[k] == placements[ri].resource) {
+                            resource_index = k;
+                            break;
+                        }
+                    }
+                    if (resource_index == QWI_IR_NO_INDEX) {
+                        free(rparts);
+                        free(pparts);
+                        status = qwi__fail(QWI_E_INTERNAL, QWI_ERROR_INTERNAL,
+                                           "internal.state",
+                                           "placement resource is missing while building IR state");
+                        goto cleanup;
+                    }
+                    pparts[ri].id = placements[ri].id;
+                    pparts[ri].resource_index = resource_index;
+                    pparts[ri].x = placements[ri].x;
+                    pparts[ri].y = placements[ri].y;
+                    pparts[ri].order = placements[ri].order;
+                }
+            }
+            parts.canvas_id = canvas_id;
+            parts.width = canvas_width;
+            parts.height = canvas_height;
+            parts.source_format = encoding == QWI_IR_TEXT ?
+                                      (uint32_t)QWI_SOURCE_IR_TEXT :
+                                      (uint32_t)QWI_SOURCE_IR_BINARY;
+            parts.exif_orientation = 0u;
+            parts.metadata_discarded = 0u;
+            parts.resources = rparts;
+            parts.resource_count = resource_count;
+            parts.placements = pparts;
+            parts.placement_count = placement_count;
+            qwimage_edit_options_init(&options);
+            options.max_dimension = context->max_dimension;
+            options.max_instances = context->max_instances;
+            options.max_pixels = context->max_pixels;
+            options.max_undo_depth = context->max_undo_depth;
+            edit_status = qwimage_edit_create_parts(&parts, &options, &edit);
+            free(rparts);
+            free(pparts);
+            if (edit_status != QW_STATUS_OK) {
+                if (edit_status == QW_STATUS_ERR_OUT_OF_MEMORY) {
+                    status = qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                                       "out of memory building the IR project state");
+                } else if (edit_status == QW_STATUS_ERR_RESOURCE_LIMIT) {
+                    status = qwi__fail(QWI_E_LIMIT, QWI_ERROR_TOO_LARGE, "limit.dimension",
+                                       "IR project exceeds configured limits");
+                } else {
+                    status = qwi__fail(QWI_E_CORRUPT, QWI_ERROR_MALFORMED,
+                                       "ir.project.invalid",
+                                       "IR project violates placement/resource constraints "
+                                       "(image edit status %d)", (int)edit_status);
+                }
                 goto cleanup;
             }
-            state->placement_count = placement_count;
-            for (index = 0u; index < placement_count; index++) {
-                state->placements[index] = placements[index];
-                qwi__resource_ref(state->placements[index].resource);
+            project = (QwiProjectObj *)calloc(1u, sizeof(*project));
+            if (project == NULL) {
+                qwimage_edit_release(edit);
+                status = qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
+                                   "out of memory allocating the project record");
+                goto cleanup;
             }
-        }
-        project = (QwiProjectObj *)calloc(1u, sizeof(*project));
-        if (project == NULL) {
-            status = qwi__fail(QWI_E_NOMEM, QWI_ERROR_MEMORY, "memory.allocation",
-                               "out of memory allocating the project record");
-            goto cleanup;
-        }
-        project->context = context;
-        project->current = state;
-        state = NULL;
-        handle = qwi__handle_new(context, QWI_HANDLE_PROJECT, project);
-        if (handle == NULL) {
-            qwi__project_payload_free(project);
+            project->context = context;
+            project->edit = edit;
+            handle = qwi__handle_new(context, QWI_HANDLE_PROJECT, project);
+            if (handle == NULL) {
+                qwi__project_payload_free(project);
+                project = NULL;
+                status = qwi__last_status();
+                goto cleanup;
+            }
             project = NULL;
-            status = qwi__last_status();
-            goto cleanup;
+            *out_project = (QwiProject *)handle;
+            status = QWI_OK;
         }
-        project = NULL;
-        *out_project = (QwiProject *)handle;
-        status = QWI_OK;
     }
 
 cleanup:
     if (resources != NULL) {
         uint32_t resource_index;
         for (resource_index = 0u; resource_index < resource_count; resource_index++) {
-            qwi__resource_unref(resources[resource_index]);
+            qwi_ir_resource_unref(resources[resource_index]);
         }
         free(resources);
     }
@@ -1219,9 +1361,6 @@ cleanup:
     }
     if (objects != NULL) {
         free(objects);
-    }
-    if (state != NULL) {
-        qwi__state_unref(state);
     }
     if (project != NULL) {
         qwi__project_payload_free(project);

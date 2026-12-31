@@ -6,6 +6,7 @@
 
 #include "quirewise/image_sdk/qwi.h"
 #include "quirewise/image/pixels.h"
+#include "quirewise/image/edit.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -164,57 +165,17 @@ enum {
 };
 
 /* ------------------------------------------------------------------------- */
-/* Immutable resources, placements and states                                */
+/* Project and snapshot handles (state ownership lives in Quirewise::Image)  */
 /* ------------------------------------------------------------------------- */
-
-typedef struct QwiResource {
-    uint32_t refcount;
-    char id[QWI_ID_MAX];
-    uint32_t width;
-    uint32_t height;
-    size_t size; /* width * height * 4 */
-    uint8_t *rgba;
-} QwiResource;
-
-typedef struct QwiPlacement {
-    char id[QWI_ID_MAX];
-    QwiResource *resource;
-    int64_t x;
-    int64_t y;
-    int64_t order;
-} QwiPlacement;
-
-/* Provenance recorded when a state is opened/created (M3).  It travels with
- * the state through edits/undo/transforms and is never serialised into IR. */
-typedef struct QwiProvenance {
-    uint32_t format;           /* QwiSourceFormat */
-    uint32_t exif_orientation; /* raw EXIF Orientation tag 0..8 (0 = absent) */
-    uint32_t metadata_discarded; /* nonzero when JPEG APP1..APP15/COM metadata was dropped */
-} QwiProvenance;
-
-/* A state is immutable once published.  Placements are stored in ascending
- * `order`, which is also the guaranteed unique paint order. */
-typedef struct QwiState {
-    uint32_t refcount;
-    char canvas_id[QWI_ID_MAX];
-    uint32_t width;
-    uint32_t height;
-    uint32_t placement_count;
-    QwiPlacement *placements;
-    QwiProvenance source;
-} QwiState;
 
 typedef struct QwiProjectObj {
     struct QwiContext *context;
-    QwiState *current; /* owned reference */
-    QwiState **undo;   /* owned references; undo[undo_count - 1] is most recent */
-    uint32_t undo_count;
-    uint32_t undo_capacity;
+    QwImageEdit *edit; /* Image-owned project/edit state */
 } QwiProjectObj;
 
 typedef struct QwiSnapshotObj {
-    QwiState *state; /* owned reference; independent of the project's lifetime */
     struct QwiContext *context; /* context that owns the snapshot handle */
+    QwImageEditSnapshot *snapshot; /* Image-owned immutable snapshot */
 } QwiSnapshotObj;
 
 typedef struct QwiBufferObj {
@@ -231,23 +192,6 @@ typedef struct QwiBufferObj {
 /* ------------------------------------------------------------------------- */
 /* Core helpers (qwi_core.c)                                                 */
 /* ------------------------------------------------------------------------- */
-
-QwiResource *qwi__resource_new(const char *id, uint32_t width, uint32_t height,
-                               uint8_t *rgba_taken);
-void qwi__resource_ref(QwiResource *resource);
-void qwi__resource_unref(QwiResource *resource);
-
-QwiState *qwi__state_new(const char *canvas_id, uint32_t width, uint32_t height);
-void qwi__state_ref(QwiState *state);
-void qwi__state_unref(QwiState *state);
-/* Deep-copies placements (each resource gains a reference) and canvas id. */
-QwiState *qwi__state_clone(const QwiState *source);
-/* Returns 1 when `candidate` is already used by the canvas id, an instance id
- * or a resource id of `state` (or by canvas_id if not covered). */
-int qwi__state_id_used(const QwiState *state, const char *candidate);
-/* Writes a unique id to out (size QWI_ID_MAX): `base`, or `base-2`, `base-3`,
- * ... truncated as needed to fit. */
-void qwi__state_unique_id(const QwiState *state, const char *base, char *out);
 
 QwiHandle *qwi__handle_new(QwiContext *context, QwiHandleKind kind, void *payload);
 /* Resolve a handle for an operation.  Returns the payload, or NULL after
@@ -378,15 +322,10 @@ QwiBuffer *qwi__buffer_new_reserved(QwiContext *context, uint8_t *data, size_t s
  * open_bytes.  `source` records provenance; NULL means QWI_SOURCE_RGBA8 with
  * no orientation/metadata. */
 QwiStatus qwi__project_from_rgba_owned(QwiContext *context, uint32_t width, uint32_t height,
-                                       uint8_t *rgba_taken, const QwiProvenance *source,
+                                       uint8_t *rgba_taken, uint32_t source_format,
+                                       uint32_t exif_orientation,
+                                       uint32_t metadata_discarded,
                                        QwiProject **out_project);
-
-/* Record provenance on a fresh state (used by qwi_open_ir). */
-void qwi__state_set_source(QwiState *state, uint32_t format, uint32_t exif_orientation,
-                           uint32_t metadata_discarded);
-
-/* Reset `project`'s undo history (used by open_ir). */
-void qwi__project_clear_undo(QwiProjectObj *project);
 
 /* Pixel helpers shared by qwi_ir.c and project.c. */
 QwiStatus qwi__check_geometry(QwiContext *context, uint32_t width, uint32_t height);

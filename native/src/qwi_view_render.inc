@@ -295,7 +295,13 @@ static int qwi_view_try_scaled_window(QwiViewObj *view, const QwiViewRequest *re
     window_request.height = plan->dh;
     window_request.out_width = win_w;
     window_request.out_height = win_h;
-    window_request.orientation = (uint32_t)QWIMAGE_ORIENTATION_POLICY_RAW;
+    /* The requested viewport/scaled window is in display space when the view
+     * applies orientation; Image maps it to stored stream tiles and returns
+     * upright pixels.  A stored/RAW window request here would silently cache
+     * an unoriented fit for orientations whose dims do not swap (2..4). */
+    window_request.orientation = plan->apply_orientation
+                                     ? (uint32_t)QWIMAGE_ORIENTATION_POLICY_AUTO
+                                     : (uint32_t)QWIMAGE_ORIENTATION_POLICY_RAW;
     window_request.sampling = 2u;
     window_request.scale_num = request->scale_num;
     window_request.scale_den = request->scale_den;
@@ -372,6 +378,15 @@ static int qwi_view_try_scaled_window(QwiViewObj *view, const QwiViewRequest *re
             *out_status = qwi__fail(QWI_E_CANCELLED, QWI_ERROR_CANCELLED, "view.cancelled",
                                     "the view request was cancelled while building a scaled "
                                     "window");
+            return 1;
+        }
+        if (image_status != QW_STATUS_OK) {
+            /* Surface the first decode failure with its real classification
+             * instead of silently falling through to a second decode on the
+             * same persistent session (which previously turned a transient IO
+             * short read into a misleading malformed result, or masked it). */
+            *out_status = qwi_image_failure(image_status,
+                                            "decoding the streaming view");
             return 1;
         }
         return 0;
@@ -485,8 +500,19 @@ QwiStatus qwi__view_execute(QwiViewObj *view, const QwiViewRequest *request,
             key.orientation = view->orientation;
             key.colour_policy = view->colour_policy;
             key.kind = 1u;
-            key.scale_num = request->scale_num;
-            key.scale_den = request->scale_den;
+            {
+                /* The cache key identifies the mapping, not the spelling of
+                 * the ratio: 3/25 and 1080/9000 are the same scale. */
+                uint32_t a = request->scale_num;
+                uint32_t b = request->scale_den;
+                while (b != 0u) {
+                    uint32_t remainder = a % b;
+                    a = b;
+                    b = remainder;
+                }
+                key.scale_num = request->scale_num / a;
+                key.scale_den = request->scale_den / a;
+            }
             key.viewport_w = request->viewport_width;
             key.viewport_h = request->viewport_height;
             key.tile_x = plan->tile_x;

@@ -202,7 +202,9 @@ Future<void> main(List<String> args) async {
 
   final Map<String, BrowseInput> inputs = <String, BrowseInput>{};
   final Map<String, BrowseView> views = <String, BrowseView>{};
-  final Map<String, BrowseJob> jobs = <String, BrowseJob>{};
+  final Map<String, BrowseOwnedJob> jobs = <String, BrowseOwnedJob>{};
+  int ownedDelivered = 0;
+  int ownedReleased = 0;
   final Map<String, String> viewInput = <String, String>{};
   final Map<String, String> jobInput = <String, String>{};
   final List<Map<String, dynamic>> steps = <Map<String, dynamic>>[];
@@ -479,7 +481,7 @@ Future<void> main(List<String> args) async {
             final ImageViewRequest req = requestOf(s);
             final bool prefetch = op == 'prefetch' || s['prefetch'] == true;
             final String name = s['name'] as String? ?? 'job$i';
-            final BrowseJob job = await view.submit(req, prefetch: prefetch);
+            final BrowseOwnedJob job = await view.submitOwned(req, prefetch: prefetch);
             // Time from step start to the submit acknowledgement; the final
             // rec['ms'] also includes the (tiny) map bookkeeping.  The
             // verifier adds submit_ms + the await step's deliver_ms to get the
@@ -503,12 +505,12 @@ Future<void> main(List<String> args) async {
             rec['job'] = name;
           case 'cancel_and_await':
             final String name = s['job'] as String;
-            final BrowseJob job = jobs[name]!;
+            final BrowseOwnedJob job = jobs[name]!;
             final Stopwatch cancelWatch = Stopwatch()..start();
             job.cancel();
             rec['job'] = name;
             try {
-              final ImageViewResult r = await job.result;
+              final OwnedImageViewResult r = await job.result;
               rec['deliver_ms'] = cancelWatch.elapsedMilliseconds;
               rec['outcome'] = 'delivered';
               rec['width'] = r.width;
@@ -517,6 +519,9 @@ Future<void> main(List<String> args) async {
               rec['decoded_bytes'] = r.decodedBytes;
               rec['output_bytes'] = r.outputBytes;
               rec['terminal_state'] = job.terminalState?.name;
+              ownedDelivered++;
+              r.dispose();
+              ownedReleased++;
             } on ImageSdkException catch (e) {
               rec['deliver_ms'] = cancelWatch.elapsedMilliseconds;
               rec['outcome'] = e.code.name;
@@ -527,9 +532,9 @@ Future<void> main(List<String> args) async {
             jobs.remove(name);
           case 'await':
             final String name = s['job'] as String;
-            final BrowseJob job = jobs[name]!;
+            final BrowseOwnedJob job = jobs[name]!;
             try {
-              final ImageViewResult r = await job.result;
+              final OwnedImageViewResult r = await job.result;
               // Deliver time inside this await step, before the verifier
               // hash/dump below: the timing checks use submit_ms + deliver_ms.
               rec['deliver_ms'] = sw.elapsedMilliseconds;
@@ -554,6 +559,9 @@ Future<void> main(List<String> args) async {
                 dumpFile.writeAsBytesSync(r.rgba);
                 rec['dump'] = dumpPath;
               }
+              ownedDelivered++;
+              r.dispose();
+              ownedReleased++;
             } on ImageSdkException catch (e) {
               rec['deliver_ms'] = sw.elapsedMilliseconds;
               rec['job'] = name;
@@ -796,6 +804,8 @@ Future<void> main(List<String> args) async {
             .length,
         'dart_copy_bytes': session.dartCopyBytes,
         'dart_copy_count': session.dartCopyCount,
+        'owned_delivered': ownedDelivered,
+        'owned_released': ownedReleased,
         'dart_input_bytes': session.dartInputBytes,
         'total_ms': totalWatch.elapsedMilliseconds,
         'cache_mode': !opt.containsKey('cacheBudget')
